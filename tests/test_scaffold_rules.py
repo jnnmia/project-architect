@@ -2211,7 +2211,7 @@ class TestAdversarialAuditFixes(unittest.TestCase):
     """Regression suite for every security, robustness, parser, and CLI issue."""
 
     def setUp(self):
-        self.test_dir = Path(tempfile.mkdtemp(prefix="proj_arch_test_"))
+        self.test_dir = Path(tempfile.mkdtemp(prefix="proj_arch_test_")).resolve()
         self.chmod_restore = []
         env_patcher = mock.patch.dict(os.environ, {}, clear=True)
         proc_patcher = mock.patch.object(
@@ -2237,7 +2237,7 @@ class TestAdversarialAuditFixes(unittest.TestCase):
             self.skipTest(f"Symlinks unavailable in test environment: {exc}")
 
     def test_symlink_escapes_blocked_across_commands(self):
-        outside = Path(tempfile.mkdtemp(prefix="proj_arch_outside_"))
+        outside = Path(tempfile.mkdtemp(prefix="proj_arch_outside_")).resolve()
         self.addCleanup(shutil.rmtree, outside, True)
         outside_file = outside / "outside_claude.md"
         outside_file.write_text("# Keep intact\n<!-- RULES START -->\nx\n<!-- RULES END -->\n", encoding="utf-8")
@@ -2258,20 +2258,28 @@ class TestAdversarialAuditFixes(unittest.TestCase):
         QuietResult.run(scaffold_rules.main, ["init", "--dir", str(proj), "--name", "demo"])
 
         # 2. inject must reject broken symlink pointing outside project root
-        self._symlink(proj / "GEMINI.md", "../outside_secret.txt")
+        self._symlink(proj / "GEMINI.md", os.path.join("..", "outside_secret.txt"))
         c_inj, _o2, e_inj = QuietResult.run(
             scaffold_rules.main, ["inject", "--dir", str(proj), "--agents", "gemini"]
         )
         self.assertEqual(c_inj, 2)
         self.assertFalse((self.test_dir / "outside_secret.txt").exists())
-        self.assertIn("outside", e_inj)
+        self.assertTrue(
+            "outside" in e_inj
+            or (sys.platform == "win32" and sys.version_info < (3, 10) and "Cannot resolve path" in e_inj),
+            e_inj,
+        )
 
         # 3. audit must reject broken escaping symlink even with implicit --agents None
         c_aud, _o3, e_aud = QuietResult.run(
             scaffold_rules.main, ["audit", "--dir", str(proj)]
         )
         self.assertEqual(c_aud, 2)
-        self.assertIn("outside", e_aud)
+        self.assertTrue(
+            "outside" in e_aud
+            or (sys.platform == "win32" and sys.version_info < (3, 10) and "Cannot resolve path" in e_aud),
+            e_aud,
+        )
 
         # 4. eject and inventory must reject escaping existing symlink
         (proj / "GEMINI.md").unlink()
@@ -2724,7 +2732,7 @@ class TestAdversarialAuditFixes(unittest.TestCase):
         # 3. Walk truncation at >5000 files escalates to brownfield and warns
         big_repo = self.test_dir / "big_repo"
         big_repo.mkdir()
-        fake_walk = [(str(big_repo), [], [f"asset_{i}.txt" for i in range(5005)])]
+        fake_walk = [(str(big_repo.resolve()), [], [f"asset_{i}.txt" for i in range(5005)])]
         with mock.patch.object(os, "walk", return_value=fake_walk):
             c_big, out_big, err_big = QuietResult.run(
                 scaffold_rules.main, ["inventory", "--dir", str(big_repo), "--json"]
