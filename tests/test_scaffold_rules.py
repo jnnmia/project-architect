@@ -3,6 +3,7 @@
 
 import contextlib
 import io
+import json
 import os
 import re
 import shutil
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # Add scripts directory to path for direct import
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
@@ -469,9 +471,11 @@ class TestDocumentationContract(unittest.TestCase):
 
 
     def test_readme_trees_only_name_files_that_exist(self):
-        """Guards the drift where both README trees advertised a nonexistent README.en.md."""
+        """Every README named in directory-tree blocks must resolve to an existing file."""
+        self.assertFalse((SKILL_ROOT / "README.zh-CN.md").exists())
         name_pattern = re.compile(r"\bREADME(?:\.zh-CN|\.en)?\.md\b")
-        docs = [d for d in ("README.md", "README.en.md", "README.zh-CN.md") if (SKILL_ROOT / d).is_file()]
+        docs = [d for d in ("README.md", "README.en.md") if (SKILL_ROOT / d).is_file()]
+        self.assertEqual(docs, ["README.md", "README.en.md"])
         for doc in docs:
             text = (SKILL_ROOT / doc).read_text(encoding="utf-8")
             # Inspect only the directory-tree block; prose links are not file claims.
@@ -479,15 +483,8 @@ class TestDocumentationContract(unittest.TestCase):
             tree = blocks[-1].split("```", 1)[0] if len(blocks) > 1 else ""
             for name in sorted(set(name_pattern.findall(tree))):
                 with self.subTest(doc=doc, name=name):
-                    # In GitHub layout: README.md is EN, README.zh-CN.md is CN.
-                    # In clean-core layout: README.md is CN, README.en.md is EN.
-                    exists = (SKILL_ROOT / name).is_file() or (
-                        name in ("README.zh-CN.md", "README.en.md")
-                        and (SKILL_ROOT / "README.md").is_file()
-                        and ((SKILL_ROOT / "README.en.md").is_file() or (SKILL_ROOT / "README.zh-CN.md").is_file())
-                    )
                     self.assertTrue(
-                        exists,
+                        (SKILL_ROOT / name).is_file(),
                         f"{doc} tree lists {name}, which does not exist",
                     )
 
@@ -499,16 +496,126 @@ class TestDocumentationContract(unittest.TestCase):
         self.assertNotIn("scripts.scaffold_rules:main", text)
 
     def test_declared_version_matches_skill_metadata(self):
-        """A release must bump the version in pyproject.toml and SKILL.md together."""
+        """A release must bump pyproject.toml and SKILL.md metadata.version together."""
         pyproject = (SKILL_ROOT / "pyproject.toml").read_text(encoding="utf-8")
         skill_md = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
 
+        fm_match = re.match(r"^---\n(.*?)\n---\n", skill_md, re.DOTALL)
+        self.assertIsNotNone(fm_match, "SKILL.md is missing YAML frontmatter")
+        frontmatter = fm_match.group(1)
+
+        for key in ("version", "author", "agent_created", "tags"):
+            self.assertIsNone(
+                re.search(rf"(?m)^{key}\s*:", frontmatter),
+                f"{key} must be nested under metadata:, not at top level of frontmatter",
+            )
+
+        meta_match = re.search(r"(?m)^metadata:\s*\n((?:[ \t]+.*\n?)+)", frontmatter)
+        self.assertIsNotNone(meta_match, "SKILL.md frontmatter must include a metadata: block")
+        metadata_block = meta_match.group(1)
+        for key in ("version", "author", "agent_created", "tags"):
+            self.assertIsNotNone(
+                re.search(rf"(?m)^[ \t]+{key}\s*:", metadata_block),
+                f"{key} is missing from SKILL.md metadata block",
+            )
+
         pyproject_version = re.search(r'(?m)^version\s*=\s*"([^"]+)"', pyproject)
-        skill_version = re.search(r'(?m)^\s*version\s*:\s*"([^"]+)"', skill_md)
+        skill_version = re.search(r'(?m)^[ \t]+version\s*:\s*"([^"]+)"', metadata_block)
         self.assertIsNotNone(pyproject_version, "no version found in pyproject.toml")
         self.assertIsNotNone(skill_version, "no version found in SKILL.md metadata")
 
         self.assertEqual(pyproject_version.group(1), skill_version.group(1))
+
+    def test_brownfield_guide_and_skill_contract_are_aligned(self):
+        """Brownfield guide, escalation guard, and Walk Test must be aligned across docs."""
+        guide = SKILL_ROOT / "references" / "brownfield-adoption-guide.md"
+        self.assertTrue(guide.is_file(), "references/brownfield-adoption-guide.md is missing")
+
+        guide_text = guide.read_text(encoding="utf-8")
+        for token in ("live", "leftover", "ghost", "Walk Test"):
+            self.assertIn(token, guide_text)
+
+        skill_text = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        for token in ("brownfield-adoption-guide.md", "存量接入", "防过度脚手架", "live", "leftover", "ghost", "Walk Test"):
+            self.assertIn(token, skill_text)
+
+        for doc_name in ("README.md", "README.en.md"):
+            doc_text = (SKILL_ROOT / doc_name).read_text(encoding="utf-8")
+            self.assertIn("brownfield-adoption-guide.md", doc_text)
+            self.assertIn("inventory", doc_text)
+
+    @staticmethod
+    def _strip_fences(text: str) -> str:
+        return scaffold_rules._strip_fenced_code_blocks(text)
+
+    def test_readme_toc_anchors_resolve_to_headings(self):
+        """Every anchor link in README TOC sections must resolve to an actual heading."""
+        for doc_name, toc_heading in (("README.md", "## 目录"), ("README.en.md", "## Table of Contents")):
+            text = (SKILL_ROOT / doc_name).read_text(encoding="utf-8")
+            self.assertIn(toc_heading, text)
+            after_toc = text.split(toc_heading, 1)[1]
+            toc_body = after_toc.split("\n---", 1)[0]
+            anchors = re.findall(r"\[[^\]]+\]\(#([^)]+)\)", toc_body)
+            self.assertGreater(len(anchors), 5, f"{doc_name} TOC matched too few anchors")
+
+            no_fences = self._strip_fences(text)
+            headings = re.findall(r"(?m)^#{1,6}\s+(.+?)\s*$", no_fences)
+            slugs = {
+                re.sub(r"[^\w\s-]", "", h.strip().lower()).replace(" ", "-")
+                for h in headings
+            }
+            for anchor in anchors:
+                with self.subTest(doc=doc_name, anchor=anchor):
+                    self.assertIn(anchor, slugs, f"{doc_name} TOC anchor '#{anchor}' has no matching heading")
+
+    def test_readme_trees_match_assets_and_references(self):
+        """README topology trees must list existing assets/templates and references files accurately."""
+        expected_templates = {p.name for p in (SKILL_ROOT / "assets" / "templates").glob("*.md")}
+        expected_refs = {p.name for p in (SKILL_ROOT / "references").glob("*.md")}
+        for doc_name in ("README.md", "README.en.md"):
+            text = (SKILL_ROOT / doc_name).read_text(encoding="utf-8")
+            blocks = text.split("```text")
+            tree = blocks[-1].split("```", 1)[0] if len(blocks) > 1 else ""
+            for tmpl in sorted(expected_templates):
+                with self.subTest(doc=doc_name, template=tmpl):
+                    self.assertIn(tmpl, tree)
+            for ref in sorted(expected_refs):
+                with self.subTest(doc=doc_name, reference=ref):
+                    self.assertIn(ref, tree)
+
+            current_section = ""
+            for line in tree.splitlines():
+                if "references/" in line:
+                    current_section = "references"
+                    continue
+                if "assets/templates/" in line:
+                    current_section = "templates"
+                    continue
+                if line.strip().startswith("├── ") and "/" in line:
+                    current_section = ""
+                    continue
+                if line.strip().startswith("└── ") and "/" in line:
+                    current_section = ""
+                    continue
+                m = re.search(r"([A-Za-z0-9_.-]+\.md)\b", line)
+                if m and current_section in ("references", "templates"):
+                    fname = m.group(1)
+                    if current_section == "references":
+                        self.assertTrue((SKILL_ROOT / "references" / fname).is_file(), f"{doc_name} lists missing ref {fname}")
+                    else:
+                        self.assertTrue((SKILL_ROOT / "assets" / "templates" / fname).is_file(), f"{doc_name} lists missing template {fname}")
+
+    def test_minimal_cli_example_passes_validate_and_audit_strict(self):
+        """Shipped minimal-cli example must pass validate and strict audit out of the box."""
+        example_dir = SKILL_ROOT / "examples" / "minimal-cli"
+        code_val, _o1, err1 = QuietResult.run(
+            scaffold_rules.main, ["validate", "--dir", str(example_dir)]
+        )
+        self.assertEqual(code_val, 0, err1)
+        code_aud, _o2, err2 = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(example_dir), "--strict"]
+        )
+        self.assertEqual(code_aud, 0, err2)
 
 
 class TestDetectCommand(unittest.TestCase):
@@ -516,6 +623,14 @@ class TestDetectCommand(unittest.TestCase):
 
     def setUp(self):
         self.test_dir = Path(tempfile.mkdtemp(prefix="proj_arch_test_"))
+        env_patcher = mock.patch.dict(os.environ, {}, clear=True)
+        proc_patcher = mock.patch.object(
+            scaffold_rules, "_detect_ancestor_process_names", return_value=[]
+        )
+        env_patcher.start()
+        proc_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        self.addCleanup(proc_patcher.stop)
 
     def tearDown(self):
         shutil.rmtree(self.test_dir, ignore_errors=True)
@@ -584,8 +699,10 @@ class TestActiveAgentDetection(unittest.TestCase):
     """Active agent detection from environment variables and process markers."""
 
     def test_active_agent_indicators_table_matches_targets(self):
-        """All keys in ACTIVE_AGENT_INDICATORS must be known agents."""
+        """All keys in indicator and process-pattern tables must be known agents."""
         for agent in scaffold_rules.ACTIVE_AGENT_INDICATORS:
+            self.assertIn(agent, scaffold_rules.AGENT_TARGET_MAP)
+        for agent in scaffold_rules.ACTIVE_AGENT_PROCESS_PATTERNS:
             self.assertIn(agent, scaffold_rules.AGENT_TARGET_MAP)
 
     def test_detect_claude_environment(self):
@@ -613,7 +730,7 @@ class TestActiveAgentDetection(unittest.TestCase):
 
         env_antigravity = {"ANTIGRAVITY_AGENT": "1"}
         agent2, _ = scaffold_rules.detect_active_agent(env_antigravity)
-        self.assertEqual(agent2, "gemini")
+        self.assertEqual(agent2, "agents")
 
     def test_detect_windsurf_environment(self):
         env = {"WINDSURF_VERSION": "1.0.0"}
@@ -631,7 +748,7 @@ class TestActiveAgentDetection(unittest.TestCase):
         self.assertEqual(agent, "cline")
 
     def test_detect_continue_environment(self):
-        env = {"CONTINUE_GLOBAL_DIR": str(Path.home() / ".continue")}
+        env = {"CONTINUE_AGENT": "1"}
         agent, _ = scaffold_rules.detect_active_agent(env)
         self.assertEqual(agent, "continue")
 
@@ -649,17 +766,86 @@ class TestActiveAgentDetection(unittest.TestCase):
         self.assertEqual(agent, "trae")
         self.assertIn("override", reason)
 
+    def test_detect_explicit_override_short_circuits_other_markers(self):
+        env = {
+            "ACTIVE_AGENT": "trae",
+            "CLAUDE_CODE": "1",
+            "CURSOR_AGENT": "1",
+        }
+        agents = scaffold_rules.detect_active_agents(env)
+        self.assertEqual(len(agents), 1)
+        self.assertEqual(agents[0][0], "trae")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            (selected, unknown), _out, _err = QuietResult.run(
+                scaffold_rules.resolve_target_agents, "current", Path(tmp), env=env
+            )
+            self.assertEqual(unknown, [])
+            self.assertEqual(selected, ["agents", "trae"])
+
+    def test_detect_explicit_override_none_disables_detection(self):
+        env = {
+            "ACTIVE_AGENT": "none",
+            "CLAUDE_CODE": "1",
+        }
+        self.assertEqual(scaffold_rules.detect_active_agents(env), [])
+
+    def test_static_config_and_generic_cursor_env_vars_do_not_false_positive(self):
+        env = {
+            "CURSOR_THEME": "Adwaita",
+            "CURSOR_SHAPE": "",
+            "CURSOR_SIZE": "24",
+            "CLAUDE_CODE": "",
+            "CLAUDE_CODE_ENTRYPOINT": "0",
+            "CURSOR_AGENT": "false",
+            "CODEIUM_API_KEY": "secret",
+            "CLINE_API_KEY": "secret",
+            "CLINE_DIR": "/tmp/cline",
+            "CONTINUE_GLOBAL_DIR": "/tmp/continue",
+            "GITHUB_COPILOT_API_KEY": "secret",
+        }
+        self.assertEqual(scaffold_rules.detect_active_agents(env), [])
+
     def test_no_active_agent_when_environment_is_empty(self):
         agent, reason = scaffold_rules.detect_active_agent({})
         self.assertIsNone(agent)
         self.assertIn("no active agent", reason)
+
+    def test_explicit_env_does_not_leak_host_ancestor_processes(self):
+        with mock.patch.object(
+            scaffold_rules, "_detect_ancestor_process_names", return_value=["claude"]
+        ):
+            self.assertEqual(scaffold_rules.detect_active_agents({}), [])
+
+    def test_ancestor_process_matching_avoids_substring_false_positives(self):
+        self.assertEqual(
+            scaffold_rules.detect_active_agents(
+                {},
+                proc_names=["python3", "bash", "decline", "extrae", "continue-runner", "subagents"],
+            ),
+            [],
+        )
+        self.assertEqual(
+            [a for a, _ in scaffold_rules.detect_active_agents({}, proc_names=["bash", "claude-code"])],
+            ["claude"],
+        )
+        self.assertEqual(
+            [a for a, _ in scaffold_rules.detect_active_agents({}, proc_names=["bash", "antigravity"])],
+            ["agents"],
+        )
+        self.assertEqual(
+            [a for a, _ in scaffold_rules.detect_active_agents({}, proc_names=["bash", "Cursor Helper"])],
+            ["cursor"],
+        )
 
     def test_resolve_target_agents_auto_expansion(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             tmp_path.joinpath(".cursor", "rules").mkdir(parents=True)
             env = {"CLAUDE_CODE": "1"}
-            selected, unknown = scaffold_rules.resolve_target_agents("auto", tmp_path, env=env)
+            (selected, unknown), _out, _err = QuietResult.run(
+                scaffold_rules.resolve_target_agents, "auto", tmp_path, env=env
+            )
             self.assertEqual(unknown, [])
             self.assertIn("agents", selected)
             self.assertIn("claude", selected)
@@ -669,18 +855,162 @@ class TestActiveAgentDetection(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             env = {"WINDSURF_AGENT": "1"}
-            selected, unknown = scaffold_rules.resolve_target_agents("current", tmp_path, env=env)
+            (selected, unknown), _out, _err = QuietResult.run(
+                scaffold_rules.resolve_target_agents, "current", tmp_path, env=env
+            )
             self.assertEqual(unknown, [])
             self.assertEqual(selected, ["agents", "windsurf"])
 
-    def test_detect_active_only_flag(self):
+    def test_resolve_target_agents_current_skips_disk_scan_and_handles_unknowns(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            code, out, _err = QuietResult.run(
-                scaffold_rules.main, ["detect", "--dir", str(tmp_path), "--active-only"]
+            tmp_path.joinpath(".cursor", "rules").mkdir(parents=True)
+            env = {"CLAUDE_CODE": "1"}
+            with mock.patch.object(
+                scaffold_rules, "detect_agent_signatures", wraps=scaffold_rules.detect_agent_signatures
+            ) as spy_detect:
+                (selected, unknown), out, _err = QuietResult.run(
+                    scaffold_rules.resolve_target_agents, "current,bogus", tmp_path, env=env
+                )
+            spy_detect.assert_not_called()
+            self.assertEqual(selected, ["agents", "claude", "bogus"])
+            self.assertEqual(unknown, ["bogus"])
+            self.assertIn("Expanded '--agents current' to: agents, claude", out)
+            self.assertNotIn("bogus", out)
+
+    def test_detect_active_only_flag_isolated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+                scaffold_rules, "_detect_ancestor_process_names", return_value=[]
+            ):
+                code, out, _err = QuietResult.run(
+                    scaffold_rules.main, ["detect", "--dir", str(tmp_path), "--active-only"]
+                )
+                self.assertEqual(code, 0)
+                self.assertEqual(out.strip(), "none")
+
+                code2, out2, _err2 = QuietResult.run(
+                    scaffold_rules.main,
+                    ["detect", "--dir", str(tmp_path), "--active-only", "--fail-if-empty"],
+                )
+                self.assertEqual(code2, 1)
+                self.assertEqual(out2.strip(), "none")
+
+            with mock.patch.dict(os.environ, {"CLAUDE_CODE": "1"}, clear=True), mock.patch.object(
+                scaffold_rules, "_detect_ancestor_process_names", return_value=[]
+            ):
+                code3, out3, _err3 = QuietResult.run(
+                    scaffold_rules.main,
+                    ["detect", "--dir", str(tmp_path), "--active-only", "--fail-if-empty"],
+                )
+                self.assertEqual(code3, 0)
+                self.assertEqual(out3.strip(), "claude")
+
+    def test_detect_active_agents_dedupes_agents_and_handles_multiple(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            with mock.patch.dict(os.environ, {"ACTIVE_AGENT": "agents"}, clear=True), mock.patch.object(
+                scaffold_rules, "_detect_ancestor_process_names", return_value=[]
+            ):
+                code, out, err = QuietResult.run(
+                    scaffold_rules.main, ["detect", "--dir", str(tmp_path)]
+                )
+                self.assertEqual(code, 0)
+                self.assertIn('--agents "agents"', out)
+                self.assertNotIn("agents,agents", out)
+                self.assertNotIn("Nothing here to base a decision on", err)
+
+            with mock.patch.dict(
+                os.environ, {"CLAUDE_CODE": "1", "CURSOR_AGENT": "1"}, clear=True
+            ), mock.patch.object(
+                scaffold_rules, "_detect_ancestor_process_names", return_value=[]
+            ):
+                code2, out2, _err2 = QuietResult.run(
+                    scaffold_rules.main, ["detect", "--dir", str(tmp_path)]
+                )
+                self.assertEqual(code2, 0)
+                self.assertIn("Active runtime agent : claude", out2)
+                self.assertIn("Additional runtime   : cursor", out2)
+                self.assertIn('--agents "agents,claude,cursor"', out2)
+
+    def test_cli_inject_and_eject_with_current_and_auto(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            scaffold_rules.main(
+                ["init", "--dir", str(tmp_path), "--name", "demo", "--purpose", "p"]
             )
-            self.assertEqual(code, 0)
-            self.assertTrue(out.strip() in list(scaffold_rules.AGENT_TARGET_MAP) + ["none"])
+            tmp_path.joinpath(".cursor", "rules").mkdir(parents=True)
+
+            with mock.patch.dict(os.environ, {"CLAUDE_CODE": "1"}, clear=True), mock.patch.object(
+                scaffold_rules, "_detect_ancestor_process_names", return_value=[]
+            ):
+                code_dry, out_dry, _err = QuietResult.run(
+                    scaffold_rules.main,
+                    ["inject", "--dir", str(tmp_path), "--agents", "current", "--dry-run"],
+                )
+                self.assertEqual(code_dry, 0)
+                self.assertIn("[DRY-RUN]", out_dry)
+                self.assertFalse((tmp_path / "CLAUDE.md").exists())
+
+                code_cur, _out, _err = QuietResult.run(
+                    scaffold_rules.main,
+                    ["inject", "--dir", str(tmp_path), "--agents", "current"],
+                )
+                self.assertEqual(code_cur, 0)
+                self.assertTrue((tmp_path / "AGENTS.md").is_file())
+                self.assertTrue((tmp_path / "CLAUDE.md").is_file())
+                self.assertFalse((tmp_path / ".cursor" / "rules" / "project-rules.mdc").exists())
+
+                code_auto, _out, _err = QuietResult.run(
+                    scaffold_rules.main,
+                    ["inject", "--dir", str(tmp_path), "--agents", "auto"],
+                )
+                self.assertEqual(code_auto, 0)
+                self.assertTrue((tmp_path / ".cursor" / "rules" / "project-rules.mdc").is_file())
+
+            with mock.patch.dict(os.environ, {"CURSOR_AGENT": "1"}, clear=True), mock.patch.object(
+                scaffold_rules, "_detect_ancestor_process_names", return_value=[]
+            ):
+                code_ej_cur, _out, _err = QuietResult.run(
+                    scaffold_rules.main,
+                    ["eject", "--dir", str(tmp_path), "--agents", "current"],
+                )
+                self.assertEqual(code_ej_cur, 0)
+                self.assertFalse((tmp_path / ".cursor" / "rules" / "project-rules.mdc").exists())
+                self.assertIn(
+                    scaffold_rules.DEFAULT_START_MARKER,
+                    (tmp_path / "AGENTS.md").read_text(encoding="utf-8"),
+                )
+                self.assertTrue((tmp_path / "CLAUDE.md").is_file())
+
+            with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+                scaffold_rules, "_detect_ancestor_process_names", return_value=[]
+            ):
+                code_ej_empty, _out, err_empty = QuietResult.run(
+                    scaffold_rules.main,
+                    ["eject", "--dir", str(tmp_path), "--agents", "current"],
+                )
+                self.assertEqual(code_ej_empty, 0)
+                self.assertIn("No active runtime agent detected", err_empty)
+                self.assertIn(
+                    scaffold_rules.DEFAULT_START_MARKER,
+                    (tmp_path / "AGENTS.md").read_text(encoding="utf-8"),
+                )
+
+            with mock.patch.dict(os.environ, {"CLAUDE_CODE": "1"}, clear=True), mock.patch.object(
+                scaffold_rules, "_detect_ancestor_process_names", return_value=[]
+            ):
+                code_ej_auto, _out, _err = QuietResult.run(
+                    scaffold_rules.main,
+                    ["eject", "--dir", str(tmp_path), "--agents", "auto"],
+                )
+                self.assertEqual(code_ej_auto, 0)
+                self.assertFalse((tmp_path / "CLAUDE.md").exists())
+                self.assertNotIn(
+                    scaffold_rules.DEFAULT_START_MARKER,
+                    (tmp_path / "AGENTS.md").read_text(encoding="utf-8"),
+                )
 
 
 class TestAgentTargetSelection(unittest.TestCase):
@@ -733,12 +1063,25 @@ class TestAgentTargetSelection(unittest.TestCase):
 
     def test_documented_agent_sets_stay_narrow(self):
         """No doc should demonstrate a blanket injection of every supported target."""
-        pattern = re.compile(r'--agents\s+"([^"]+)"')
-        docs = [d for d in ("SKILL.md", "README.md", "README.en.md", "README.zh-CN.md") if (SKILL_ROOT / d).is_file()]
+        pattern = re.compile(
+            r'--agents(?:\s+|=)(?:"([^"]+)"|\'([^\']+)\'|([a-zA-Z0-9_,-]+))'
+        )
+        docs = [
+            "SKILL.md",
+            "README.md",
+            "README.en.md",
+            "references/agent-rules-mapping.md",
+            "references/brownfield-adoption-guide.md",
+        ]
+        matched = 0
         for doc in docs:
-            text = (SKILL_ROOT / doc).read_text(encoding="utf-8")
-            for value in pattern.findall(text):
+            path = SKILL_ROOT / doc
+            self.assertTrue(path.is_file(), f"Missing documented file: {doc}")
+            text = path.read_text(encoding="utf-8")
+            for groups in pattern.findall(text):
+                value = next(g for g in groups if g)
                 keys = [k.strip() for k in value.split(",") if k.strip()]
+                matched += 1
                 with self.subTest(doc=doc, value=value):
                     self.assertLessEqual(
                         len(keys),
@@ -746,6 +1089,7 @@ class TestAgentTargetSelection(unittest.TestCase):
                         f"{doc} demonstrates injecting {len(keys)} targets; "
                         "documented examples must stay a confirmed subset",
                     )
+        self.assertGreater(matched, 0, "Expected at least one --agents example in docs")
 
 
 class TestAdversarialHardening(unittest.TestCase):
@@ -1215,6 +1559,1240 @@ class TestMaxRuleLenControl(unittest.TestCase):
         self.assertNotIn("exceeds", err)
         claude_text = (self.test_dir / "CLAUDE.md").read_text(encoding="utf-8")
         self.assertIn(long_rule, claude_text)
+
+
+class TestL0RouterAgentsTemplate(unittest.TestCase):
+    """Baseline AGENTS.md generated by init acts as a concise L0 router."""
+
+    def setUp(self):
+        self.test_dir = Path(tempfile.mkdtemp(prefix="proj_arch_test_"))
+
+    def tearDown(self):
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def test_init_generates_l0_router_agents_md_with_valid_links(self):
+        code, _out, _err = QuietResult.run(
+            scaffold_rules.main,
+            [
+                "init",
+                "--dir",
+                str(self.test_dir),
+                "--name",
+                "router-app",
+                "--purpose",
+                "轻量本地路由测试项目",
+            ],
+        )
+        self.assertEqual(code, 0)
+        agents_file = self.test_dir / "AGENTS.md"
+        text = agents_file.read_text(encoding="utf-8")
+
+        self.assertIn("# router-app - Agent Governance", text)
+        self.assertIn("轻量本地路由测试项目", text)
+        self.assertIn("## Where Things Live", text)
+        self.assertIn("## Route by Task", text)
+        self.assertIn("## The One Rule", text)
+        self.assertLessEqual(len(text.splitlines()), 40)
+        self.assertNotIn("[PROJECT_NAME]", text)
+        self.assertNotIn("[PROJECT_PURPOSE_SUMMARY]", text)
+
+        errors = scaffold_rules._check_context_links(agents_file, text, self.test_dir.resolve())
+        self.assertEqual(errors, [])
+
+    def test_init_preserves_existing_agents_md(self):
+        QuietResult.run(
+            scaffold_rules.main,
+            ["init", "--dir", str(self.test_dir), "--name", "demo", "--purpose", "p"],
+        )
+        agents_file = self.test_dir / "AGENTS.md"
+        custom = "# Custom AGENTS\n- keep me\n"
+        agents_file.write_text(custom, encoding="utf-8")
+
+        code, out, _err = QuietResult.run(
+            scaffold_rules.main,
+            ["init", "--dir", str(self.test_dir), "--name", "demo", "--purpose", "p", "--force"],
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("[SKIP] Baseline AGENTS.md already exists", out)
+        self.assertEqual(agents_file.read_text(encoding="utf-8"), custom)
+
+
+class TestPointerModeInjection(unittest.TestCase):
+    """Pointer mode keeps full rules in AGENTS.md and lightweight pointers elsewhere."""
+
+    def setUp(self):
+        self.test_dir = Path(tempfile.mkdtemp(prefix="proj_arch_test_"))
+        QuietResult.run(
+            scaffold_rules.main,
+            ["init", "--dir", str(self.test_dir), "--name", "ptr-demo", "--purpose", "p"],
+        )
+
+    def tearDown(self):
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def test_pointer_mode_writes_summary_to_agents_and_pointers_elsewhere(self):
+        code, _out, err = QuietResult.run(
+            scaffold_rules.main,
+            [
+                "inject",
+                "--dir",
+                str(self.test_dir),
+                "--agents",
+                "agents,claude,gemini,cursor",
+                "--mode",
+                "pointer",
+            ],
+        )
+        self.assertEqual(code, 0, err)
+
+        agents_text = (self.test_dir / "AGENTS.md").read_text(encoding="utf-8")
+        claude_text = (self.test_dir / "CLAUDE.md").read_text(encoding="utf-8")
+        gemini_text = (self.test_dir / "GEMINI.md").read_text(encoding="utf-8")
+        cursor_text = (
+            self.test_dir / ".cursor" / "rules" / "project-rules.mdc"
+        ).read_text(encoding="utf-8")
+
+        self.assertIn("## 项目治理与核心原则（自动生成）", agents_text)
+        self.assertIn("<!-- RULES START -->\n@AGENTS.md\n<!-- RULES END -->", claude_text)
+        self.assertIn("<!-- RULES START -->\n@./AGENTS.md\n<!-- RULES END -->", gemini_text)
+        self.assertIn("alwaysApply: true", cursor_text)
+        self.assertIn("../../AGENTS.md", cursor_text)
+        self.assertIn("../../.specify/memory/constitution.md", cursor_text)
+        self.assertNotIn("#### 1.", claude_text)
+        self.assertNotIn("#### 1.", cursor_text)
+
+    def test_pointer_mode_respects_english_constitution(self):
+        const = self.test_dir / ".specify" / "memory" / "constitution.md"
+        const.write_text(
+            "# Demo\n\n## Core Principles\n\n### 1. Layering\n"
+            "- Modules MUST stay decoupled.\n",
+            encoding="utf-8",
+        )
+        code, _out, err = QuietResult.run(
+            scaffold_rules.main,
+            [
+                "inject",
+                "--dir",
+                str(self.test_dir),
+                "--agents",
+                "agents,copilot,cursor,cline",
+                "--mode",
+                "pointer",
+            ],
+        )
+        self.assertEqual(code, 0, err)
+        copilot_text = (
+            self.test_dir / ".github" / "copilot-instructions.md"
+        ).read_text(encoding="utf-8")
+        cursor_text = (
+            self.test_dir / ".cursor" / "rules" / "project-rules.mdc"
+        ).read_text(encoding="utf-8")
+        cline_text = (self.test_dir / ".clinerules").read_text(encoding="utf-8")
+
+        self.assertIn("## Project Governance Entry (Pointer Mode)", copilot_text)
+        self.assertIn("../AGENTS.md", copilot_text)
+        self.assertIn("../.specify/memory/constitution.md", copilot_text)
+        self.assertIn("## Project Governance Entry (Pointer Mode)", cursor_text)
+        self.assertIn("AGENTS.md", cline_text)
+
+    def test_switching_inline_to_pointer_and_back_preserves_custom_header(self):
+        claude = self.test_dir / "CLAUDE.md"
+        header = "# User Notes\n- pytest -v\n\n"
+        claude.write_text(header, encoding="utf-8")
+
+        QuietResult.run(
+            scaffold_rules.main,
+            ["inject", "--dir", str(self.test_dir), "--agents", "agents,claude", "--mode", "inline"],
+        )
+        self.assertIn("#### 1.", claude.read_text(encoding="utf-8"))
+
+        QuietResult.run(
+            scaffold_rules.main,
+            ["inject", "--dir", str(self.test_dir), "--agents", "agents,claude", "--mode", "pointer"],
+        )
+        ptr_text = claude.read_text(encoding="utf-8")
+        self.assertTrue(ptr_text.startswith("# User Notes"))
+        self.assertIn("@AGENTS.md", ptr_text)
+        self.assertNotIn("#### 1.", ptr_text)
+
+        QuietResult.run(
+            scaffold_rules.main,
+            ["inject", "--dir", str(self.test_dir), "--agents", "agents,claude", "--mode", "inline"],
+        )
+        inline_text = claude.read_text(encoding="utf-8")
+        self.assertTrue(inline_text.startswith("# User Notes"))
+        self.assertIn("#### 1.", inline_text)
+        self.assertNotIn("@AGENTS.md", inline_text)
+
+    def test_eject_removes_pointer_only_files_and_keeps_custom_content(self):
+        claude = self.test_dir / "CLAUDE.md"
+        claude.write_text("# Private Header\n- custom: true\n\n", encoding="utf-8")
+
+        QuietResult.run(
+            scaffold_rules.main,
+            [
+                "inject",
+                "--dir",
+                str(self.test_dir),
+                "--agents",
+                "agents,claude,cursor",
+                "--mode",
+                "pointer",
+            ],
+        )
+        code, _out, _err = QuietResult.run(
+            scaffold_rules.main,
+            ["eject", "--dir", str(self.test_dir), "--agents", "claude,cursor"],
+        )
+        self.assertEqual(code, 0)
+        self.assertFalse((self.test_dir / ".cursor" / "rules" / "project-rules.mdc").exists())
+        self.assertTrue(claude.is_file())
+        cleaned = claude.read_text(encoding="utf-8")
+        self.assertIn("# Private Header", cleaned)
+        self.assertNotIn("@AGENTS.md", cleaned)
+        self.assertNotIn(scaffold_rules.DEFAULT_START_MARKER, cleaned)
+
+    def test_pointer_mode_dry_run_writes_nothing_and_matches_real_byte_count(self):
+        code, out, _err = QuietResult.run(
+            scaffold_rules.main,
+            [
+                "inject",
+                "--dir",
+                str(self.test_dir),
+                "--agents",
+                "agents,claude,cursor",
+                "--mode",
+                "pointer",
+                "--dry-run",
+            ],
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("[DRY-RUN]", out)
+        self.assertFalse((self.test_dir / "CLAUDE.md").exists())
+        self.assertFalse((self.test_dir / ".cursor").exists())
+
+        match = re.search(r"CLAUDE\.md \(0 -> (\d+) bytes", out)
+        self.assertIsNotNone(match)
+        expected_bytes = int(match.group(1))
+
+        QuietResult.run(
+            scaffold_rules.main,
+            [
+                "inject",
+                "--dir",
+                str(self.test_dir),
+                "--agents",
+                "agents,claude,cursor",
+                "--mode",
+                "pointer",
+            ],
+        )
+        self.assertEqual((self.test_dir / "CLAUDE.md").stat().st_size, expected_bytes)
+
+    def test_pointer_mode_without_agents_warns_without_modifying_agents_md(self):
+        agents_file = self.test_dir / "AGENTS.md"
+        before_agents = agents_file.read_text(encoding="utf-8")
+        code, _out, err = QuietResult.run(
+            scaffold_rules.main,
+            ["inject", "--dir", str(self.test_dir), "--agents", "claude", "--mode", "pointer"],
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("no injected rules block yet", err)
+        self.assertEqual(agents_file.read_text(encoding="utf-8"), before_agents)
+
+        agents_file.unlink()
+        code2, _out2, err2 = QuietResult.run(
+            scaffold_rules.main,
+            ["inject", "--dir", str(self.test_dir), "--agents", "claude", "--mode", "pointer"],
+        )
+        self.assertEqual(code2, 0)
+        self.assertIn("does not exist yet", err2)
+        self.assertFalse(agents_file.exists())
+
+    def test_pointer_mode_resolves_target_dir_once(self):
+        calls = {"n": 0}
+        original = Path.resolve
+
+        def counted(self, *a, **kw):
+            calls["n"] += 1
+            return original(self, *a, **kw)
+
+        Path.resolve = counted
+        try:
+            QuietResult.run(
+                scaffold_rules.main,
+                [
+                    "inject",
+                    "--dir",
+                    str(self.test_dir),
+                    "--agents",
+                    ",".join(scaffold_rules.AGENT_TARGET_MAP),
+                    "--mode",
+                    "pointer",
+                ],
+            )
+        finally:
+            Path.resolve = original
+        self.assertLessEqual(calls["n"], 3, f"resolve() called {calls['n']} times")
+
+
+class TestAuditCommand(unittest.TestCase):
+    """Read-only context audit for links, markers, drift, and token/line budget."""
+
+    def setUp(self):
+        self.test_dir = Path(tempfile.mkdtemp(prefix="proj_arch_test_"))
+        QuietResult.run(
+            scaffold_rules.main,
+            ["init", "--dir", str(self.test_dir), "--name", "audit-demo", "--purpose", "p"],
+        )
+
+    def tearDown(self):
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    @staticmethod
+    def _snapshot(root: Path):
+        return sorted(
+            (str(p.relative_to(root)), p.read_bytes() if p.is_file() else None)
+            for p in root.rglob("*")
+        )
+
+    def test_audit_passes_for_inline_and_pointer_projects(self):
+        for mode in ("inline", "pointer"):
+            with self.subTest(mode=mode):
+                QuietResult.run(
+                    scaffold_rules.main,
+                    [
+                        "inject",
+                        "--dir",
+                        str(self.test_dir),
+                        "--agents",
+                        "agents,claude,gemini,cursor",
+                        "--mode",
+                        mode,
+                    ],
+                )
+                before = self._snapshot(self.test_dir)
+                code, out, err = QuietResult.run(
+                    scaffold_rules.main, ["audit", "--dir", str(self.test_dir)]
+                )
+                self.assertEqual(code, 0, out + err)
+                self.assertIn("[PASS]", out)
+                self.assertEqual(before, self._snapshot(self.test_dir))
+
+    def test_audit_catches_broken_markdown_link(self):
+        QuietResult.run(
+            scaffold_rules.main,
+            ["inject", "--dir", str(self.test_dir), "--agents", "agents"],
+        )
+        agents_file = self.test_dir / "AGENTS.md"
+        agents_file.write_text(
+            agents_file.read_text(encoding="utf-8") + "\nSee [missing](docs/missing.md)\n",
+            encoding="utf-8",
+        )
+        code, out, _err = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(self.test_dir)]
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("broken link target 'docs/missing.md'", out)
+
+    def test_audit_catches_broken_at_import_when_agents_md_missing(self):
+        QuietResult.run(
+            scaffold_rules.main,
+            ["inject", "--dir", str(self.test_dir), "--agents", "agents,claude", "--mode", "pointer"],
+        )
+        (self.test_dir / "AGENTS.md").unlink()
+        code, out, _err = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(self.test_dir)]
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("broken @import target 'AGENTS.md'", out)
+
+    def test_audit_ignores_fenced_code_external_urls_and_anchors(self):
+        QuietResult.run(
+            scaffold_rules.main,
+            ["inject", "--dir", str(self.test_dir), "--agents", "agents"],
+        )
+        agents_file = self.test_dir / "AGENTS.md"
+        agents_file.write_text(
+            agents_file.read_text(encoding="utf-8")
+            + "\nSee [external](https://example.com/x) and [section](#where-things-live)\n"
+            + "```markdown\n[ignored](does/not/exist.md)\n@NONEXISTENT.md\n```\n",
+            encoding="utf-8",
+        )
+        code, out, err = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(self.test_dir)]
+        )
+        self.assertEqual(code, 0, out + err)
+
+    def test_audit_rejects_escaping_and_absolute_links(self):
+        outside = self.test_dir.parent / f"outside_{self.test_dir.name}.md"
+        outside.write_text("# outside\n", encoding="utf-8")
+        try:
+            agents_file = self.test_dir / "AGENTS.md"
+            base = agents_file.read_text(encoding="utf-8")
+            for bad_link in (f"../{outside.name}", "/etc/passwd"):
+                with self.subTest(bad_link=bad_link):
+                    agents_file.write_text(
+                        base + f"\n[bad]({bad_link})\n", encoding="utf-8"
+                    )
+                    code, out, _err = QuietResult.run(
+                        scaffold_rules.main, ["audit", "--dir", str(self.test_dir)]
+                    )
+                    self.assertEqual(code, 1)
+                    self.assertIn(bad_link, out)
+        finally:
+            outside.unlink(missing_ok=True)
+
+    def test_audit_catches_corrupted_markers(self):
+        (self.test_dir / "CLAUDE.md").write_text(
+            "# Notes\n<!-- RULES START -->\nHalf edited\n", encoding="utf-8"
+        )
+        code, out, _err = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(self.test_dir)]
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("unpaired or corrupted boundary markers", out)
+
+    def test_audit_detects_constitution_drift_and_recovers_after_reinject(self):
+        QuietResult.run(
+            scaffold_rules.main,
+            ["inject", "--dir", str(self.test_dir), "--agents", "agents,claude", "--mode", "inline"],
+        )
+        const = self.test_dir / ".specify" / "memory" / "constitution.md"
+        const_text = const.read_text(encoding="utf-8")
+        marker = "## Development Workflow & Checkpoints"
+        self.assertIn(marker, const_text)
+        const.write_text(
+            const_text.replace(
+                marker,
+                "### 5. 新增原则\n- 所有公开 API MUST 带版本号。\n\n" + marker,
+                1,
+            ),
+            encoding="utf-8",
+        )
+        code, out, _err = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(self.test_dir)]
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("out of sync", out)
+
+        QuietResult.run(
+            scaffold_rules.main,
+            ["inject", "--dir", str(self.test_dir), "--agents", "agents,claude", "--mode", "inline"],
+        )
+        code2, out2, err2 = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(self.test_dir)]
+        )
+        self.assertEqual(code2, 0, out2 + err2)
+
+    def test_audit_detects_tampered_pointer_block(self):
+        QuietResult.run(
+            scaffold_rules.main,
+            ["inject", "--dir", str(self.test_dir), "--agents", "agents,claude", "--mode", "pointer"],
+        )
+        claude = self.test_dir / "CLAUDE.md"
+        claude.write_text(
+            "<!-- RULES START -->\n@AGENTS.md\n# tampered\n<!-- RULES END -->\n",
+            encoding="utf-8",
+        )
+        code, out, _err = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(self.test_dir)]
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("out of sync", out)
+
+    def test_audit_warns_when_pointer_points_to_uninjected_agents_md(self):
+        QuietResult.run(
+            scaffold_rules.main,
+            ["inject", "--dir", str(self.test_dir), "--agents", "claude", "--mode", "pointer"],
+        )
+        code, out, err = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(self.test_dir)]
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("[PASS]", out)
+        self.assertIn("has no injected rules block yet", err)
+
+        code_strict, _out_s, _err_s = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(self.test_dir), "--strict"]
+        )
+        self.assertEqual(code_strict, 1)
+
+    def test_audit_warns_on_context_budget_and_fails_with_strict(self):
+        agents_file = self.test_dir / "AGENTS.md"
+        base = agents_file.read_text(encoding="utf-8")
+        agents_file.write_text(
+            base + "\n" + "\n".join(f"- line {i}" for i in range(130)) + "\n",
+            encoding="utf-8",
+        )
+        code, out, err = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(self.test_dir)]
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("[PASS]", out)
+        self.assertIn("budget: 120", err)
+
+        code_strict, out_s, _err_s = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(self.test_dir), "--strict"]
+        )
+        self.assertEqual(code_strict, 1)
+        self.assertIn("--strict", out_s)
+
+    def test_audit_io_errors_return_exit_code_2(self):
+        code_missing, _o, _e = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(self.test_dir / "nope")]
+        )
+        self.assertEqual(code_missing, 2)
+
+        code_escape, _o2, _e2 = QuietResult.run(
+            scaffold_rules.main,
+            ["audit", "--dir", str(self.test_dir), "--constitution-path", "../secret.md"],
+        )
+        self.assertEqual(code_escape, 2)
+
+        (self.test_dir / "CLAUDE.md").write_bytes("非UTF8".encode("gbk"))
+        code_gbk, _o3, err3 = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(self.test_dir)]
+        )
+        self.assertEqual(code_gbk, 2)
+        self.assertIn("not valid UTF-8", err3)
+
+
+class TestInventoryCommand(unittest.TestCase):
+    """Read-only brownfield inventory and mode/scale recommendation."""
+
+    def setUp(self):
+        self.test_dir = Path(tempfile.mkdtemp(prefix="proj_arch_test_"))
+        env_patcher = mock.patch.dict(os.environ, {}, clear=True)
+        proc_patcher = mock.patch.object(
+            scaffold_rules, "_detect_ancestor_process_names", return_value=[]
+        )
+        env_patcher.start()
+        proc_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        self.addCleanup(proc_patcher.stop)
+
+    def tearDown(self):
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    @staticmethod
+    def _snapshot(root: Path):
+        return sorted(
+            (str(p.relative_to(root)), p.read_bytes() if p.is_file() else None)
+            for p in root.rglob("*")
+        )
+
+    def test_inventory_greenfield_empty_dir_writes_nothing(self):
+        before = self._snapshot(self.test_dir)
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+            scaffold_rules, "_detect_ancestor_process_names", return_value=[]
+        ):
+            code, out, err = QuietResult.run(
+                scaffold_rules.main, ["inventory", "--dir", str(self.test_dir), "--json"]
+            )
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)
+        self.assertEqual(data["recommended_mode"], "greenfield")
+        self.assertEqual(data["scale"], "greenfield")
+        self.assertEqual(data["source_file_count"], 0)
+        self.assertEqual(data["test_file_count"], 0)
+        self.assertEqual(before, self._snapshot(self.test_dir))
+
+    def test_inventory_trivial_script_recommends_lightweight(self):
+        (self.test_dir / "helper.py").write_text("print('hi')\n", encoding="utf-8")
+        code, out, err = QuietResult.run(
+            scaffold_rules.main, ["inventory", "--dir", str(self.test_dir), "--json"]
+        )
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)
+        self.assertEqual(data["recommended_mode"], "lightweight")
+        self.assertEqual(data["scale"], "trivial")
+        self.assertEqual(data["source_file_count"], 1)
+        self.assertEqual(data["test_file_count"], 0)
+
+    def test_inventory_brownfield_detects_stacks_unmanaged_rules_and_legacy(self):
+        (self.test_dir / "pyproject.toml").write_text("[project]\nname = 'x'\n", encoding="utf-8")
+        (self.test_dir / "src").mkdir()
+        (self.test_dir / "src" / "app.py").write_text("def main(): pass\n", encoding="utf-8")
+        (self.test_dir / "tests").mkdir()
+        (self.test_dir / "tests" / "test_app.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+        (self.test_dir / "CLAUDE.md").write_text("# Handwritten rules\n", encoding="utf-8")
+        (self.test_dir / ".cursorrules").write_text("legacy rule\n", encoding="utf-8")
+        (self.test_dir / ".cursor" / "rules").mkdir(parents=True)
+        (self.test_dir / ".cursor" / "rules" / "custom.mdc").write_text("---\n---\n", encoding="utf-8")
+        (self.test_dir / "ARCHITECTURE.md").write_text("# Architecture\n", encoding="utf-8")
+        (self.test_dir / "node_modules").mkdir()
+        (self.test_dir / "node_modules" / "ignored.js").write_text("console.log(1)\n", encoding="utf-8")
+        (self.test_dir / ".git").mkdir()
+        (self.test_dir / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+
+        before = self._snapshot(self.test_dir)
+        code, out, err = QuietResult.run(
+            scaffold_rules.main, ["inventory", "--dir", str(self.test_dir), "--json"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(before, self._snapshot(self.test_dir))
+
+        data = json.loads(out)
+        self.assertEqual(data["recommended_mode"], "brownfield")
+        self.assertEqual(data["scale"], "brownfield")
+        self.assertIn("python", data["tech_stacks"])
+        self.assertIn("pyproject.toml", data["manifests"])
+        self.assertEqual(data["source_file_count"], 1)
+        self.assertEqual(data["test_file_count"], 1)
+        self.assertIn("ARCHITECTURE.md", data["governance_docs"])
+
+        ctx_by_path = {entry["path"]: entry for entry in data["context_files"]}
+        self.assertIn("CLAUDE.md", ctx_by_path)
+        self.assertEqual(ctx_by_path["CLAUDE.md"]["status"], "unmanaged")
+
+        legacy_by_path = {item["path"]: item for item in data["legacy_candidates"]}
+        self.assertIn(".cursorrules", legacy_by_path)
+        self.assertEqual(legacy_by_path[".cursorrules"]["note"], "legacy-alongside-new")
+
+    def test_inventory_classifies_managed_and_corrupted_context_files(self):
+        QuietResult.run(
+            scaffold_rules.main,
+            ["init", "--dir", str(self.test_dir), "--name", "inv-demo", "--purpose", "p"],
+        )
+        QuietResult.run(
+            scaffold_rules.main,
+            [
+                "inject",
+                "--dir",
+                str(self.test_dir),
+                "--agents",
+                "agents,claude",
+                "--mode",
+                "pointer",
+            ],
+        )
+        (self.test_dir / "GEMINI.md").write_text(
+            "# Broken\n<!-- RULES START -->\nhalf edited\n", encoding="utf-8"
+        )
+        code, out, err = QuietResult.run(
+            scaffold_rules.main, ["inventory", "--dir", str(self.test_dir), "--json"]
+        )
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)
+        ctx_by_path = {entry["path"]: entry for entry in data["context_files"]}
+        self.assertEqual(ctx_by_path["AGENTS.md"]["status"], "managed")
+        self.assertEqual(ctx_by_path["CLAUDE.md"]["status"], "managed")
+        self.assertEqual(ctx_by_path["GEMINI.md"]["status"], "corrupted-markers")
+
+    def test_inventory_human_output_contains_summary_and_guardrail(self):
+        (self.test_dir / "go.mod").write_text("module example.com/app\n", encoding="utf-8")
+        (self.test_dir / "main.go").write_text("package main\n", encoding="utf-8")
+        code, out, err = QuietResult.run(
+            scaffold_rules.main, ["inventory", "--dir", str(self.test_dir)]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("Recommended mode", out)
+        self.assertIn("brownfield", out)
+        self.assertIn("Tech stack", out)
+        self.assertIn("go", out)
+        self.assertIn("live / leftover / ghost", out)
+
+    def test_inventory_io_errors_return_exit_code_2(self):
+        code_missing, _o, _e = QuietResult.run(
+            scaffold_rules.main, ["inventory", "--dir", str(self.test_dir / "nope")]
+        )
+        self.assertEqual(code_missing, 2)
+
+        (self.test_dir / "CLAUDE.md").write_bytes("非UTF8".encode("gbk"))
+        code_gbk, _o2, err2 = QuietResult.run(
+            scaffold_rules.main, ["inventory", "--dir", str(self.test_dir)]
+        )
+        self.assertEqual(code_gbk, 2)
+        self.assertIn("not valid UTF-8", err2)
+
+
+class TestAdversarialAuditFixes(unittest.TestCase):
+    """Regression suite for every security, robustness, parser, and CLI issue."""
+
+    def setUp(self):
+        self.test_dir = Path(tempfile.mkdtemp(prefix="proj_arch_test_"))
+        self.chmod_restore = []
+        env_patcher = mock.patch.dict(os.environ, {}, clear=True)
+        proc_patcher = mock.patch.object(
+            scaffold_rules, "_detect_ancestor_process_names", return_value=[]
+        )
+        env_patcher.start()
+        proc_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        self.addCleanup(proc_patcher.stop)
+
+    def tearDown(self):
+        for path, mode in reversed(self.chmod_restore):
+            try:
+                os.chmod(path, mode)
+            except OSError:
+                pass
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def _symlink(self, link_path: Path, target, target_is_directory: bool = False):
+        try:
+            os.symlink(target, link_path, target_is_directory=target_is_directory)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"Symlinks unavailable in test environment: {exc}")
+
+    def test_symlink_escapes_blocked_across_commands(self):
+        outside = Path(tempfile.mkdtemp(prefix="proj_arch_outside_"))
+        self.addCleanup(shutil.rmtree, outside, True)
+        outside_file = outside / "outside_claude.md"
+        outside_file.write_text("# Keep intact\n<!-- RULES START -->\nx\n<!-- RULES END -->\n", encoding="utf-8")
+
+        # 1. init must reject escaping .specify symlink
+        init_proj = self.test_dir / "init_escape"
+        init_proj.mkdir()
+        self._symlink(init_proj / ".specify", outside, target_is_directory=True)
+        c_init, _o, e_init = QuietResult.run(
+            scaffold_rules.main, ["init", "--dir", str(init_proj), "--name", "esc"]
+        )
+        self.assertEqual(c_init, 2)
+        self.assertFalse((outside / "memory").exists())
+        self.assertIn("outside", e_init)
+
+        # Setup clean base project for inject/eject/audit/inventory
+        proj = self.test_dir / "proj"
+        QuietResult.run(scaffold_rules.main, ["init", "--dir", str(proj), "--name", "demo"])
+
+        # 2. inject must reject broken symlink pointing outside project root
+        self._symlink(proj / "GEMINI.md", "../outside_secret.txt")
+        c_inj, _o2, e_inj = QuietResult.run(
+            scaffold_rules.main, ["inject", "--dir", str(proj), "--agents", "gemini"]
+        )
+        self.assertEqual(c_inj, 2)
+        self.assertFalse((self.test_dir / "outside_secret.txt").exists())
+        self.assertIn("outside", e_inj)
+
+        # 3. audit must reject broken escaping symlink even with implicit --agents None
+        c_aud, _o3, e_aud = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(proj)]
+        )
+        self.assertEqual(c_aud, 2)
+        self.assertIn("outside", e_aud)
+
+        # 4. eject and inventory must reject escaping existing symlink
+        (proj / "GEMINI.md").unlink()
+        self._symlink(proj / "CLAUDE.md", outside_file)
+        c_ej, _o4, e_ej = QuietResult.run(
+            scaffold_rules.main, ["eject", "--dir", str(proj), "--agents", "claude"]
+        )
+        self.assertEqual(c_ej, 2)
+        self.assertIn("Keep intact", outside_file.read_text(encoding="utf-8"))
+        self.assertIn("outside", e_ej)
+
+        c_inv, _o5, e_inv = QuietResult.run(
+            scaffold_rules.main, ["inventory", "--dir", str(proj)]
+        )
+        self.assertEqual(c_inv, 2)
+        self.assertIn("outside", e_inv)
+
+    def test_symlink_loop_returns_clean_errors(self):
+        QuietResult.run(scaffold_rules.main, ["init", "--dir", str(self.test_dir), "--name", "loop"])
+        self._symlink(self.test_dir / "loop_a.md", "loop_b.md")
+        self._symlink(self.test_dir / "loop_b.md", "loop_a.md")
+        (self.test_dir / "CLAUDE.md").write_text("# Doc\n[loop](loop_a.md)\n", encoding="utf-8")
+
+        c_aud, out_aud, _e_aud = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(self.test_dir)]
+        )
+        self.assertEqual(c_aud, 1)
+        self.assertIn("cannot resolve link", out_aud)
+
+        self._symlink(self.test_dir / "GEMINI.md", "loop_a.md")
+        c_inj, _o2, e_inj = QuietResult.run(
+            scaffold_rules.main, ["inject", "--dir", str(self.test_dir), "--agents", "gemini"]
+        )
+        self.assertEqual(c_inj, 2)
+        self.assertIn("Cannot resolve path", e_inj)
+
+        self._symlink(self.test_dir / "bad_dir_a", "bad_dir_b", target_is_directory=True)
+        self._symlink(self.test_dir / "bad_dir_b", "bad_dir_a", target_is_directory=True)
+        c_det, _o3, _e3 = QuietResult.run(
+            scaffold_rules.main, ["detect", "--dir", str(self.test_dir / "bad_dir_a")]
+        )
+        self.assertEqual(c_det, 2)
+
+    def test_internal_cursor_rules_symlink_pointer_round_trip(self):
+        QuietResult.run(
+            scaffold_rules.main,
+            ["init", "--dir", str(self.test_dir), "--lang", "en", "--name", "ptr-sym"],
+        )
+        (self.test_dir / "cur").mkdir()
+        (self.test_dir / ".cursor").mkdir()
+        self._symlink(self.test_dir / ".cursor" / "rules", self.test_dir / "cur", target_is_directory=True)
+
+        c_inj, _o, e_inj = QuietResult.run(
+            scaffold_rules.main,
+            ["inject", "--dir", str(self.test_dir), "--agents", "agents,cursor", "--mode", "pointer", "--strict"],
+        )
+        self.assertEqual(c_inj, 0, e_inj)
+
+        mdc_text = (self.test_dir / "cur" / "project-rules.mdc").read_text(encoding="utf-8")
+        self.assertIn("[AGENTS.md](../AGENTS.md)", mdc_text)
+        self.assertNotIn("../../AGENTS.md", mdc_text)
+
+        c_aud, out_aud, err_aud = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(self.test_dir), "--strict"]
+        )
+        self.assertEqual(c_aud, 0, out_aud + err_aud)
+
+    def test_eject_prunes_subdirs_without_removing_root(self):
+        QuietResult.run(scaffold_rules.main, ["init", "--dir", str(self.test_dir), "--name", "prune"])
+        QuietResult.run(
+            scaffold_rules.main, ["inject", "--dir", str(self.test_dir), "--agents", "claude,cursor"]
+        )
+        c_ej, _o, err = QuietResult.run(
+            scaffold_rules.main, ["eject", "--dir", str(self.test_dir), "--agents", "claude,cursor"]
+        )
+        self.assertEqual(c_ej, 0, err)
+        self.assertFalse((self.test_dir / "CLAUDE.md").exists())
+        self.assertFalse((self.test_dir / ".cursor").exists())
+        self.assertTrue(self.test_dir.is_dir())
+        self.assertTrue(self.test_dir.parent.is_dir())
+
+    def test_file_as_dir_and_missing_dir_return_exit_2(self):
+        not_a_dir = self.test_dir / "regular.txt"
+        not_a_dir.write_text("hi\n", encoding="utf-8")
+        missing_dir = self.test_dir / "does_not_exist"
+
+        for subcmd_args in (
+            ["init", "--dir", str(not_a_dir)],
+            ["inject", "--dir", str(not_a_dir), "--agents", "agents"],
+            ["validate", "--dir", str(not_a_dir)],
+            ["detect", "--dir", str(not_a_dir)],
+            ["audit", "--dir", str(not_a_dir)],
+            ["eject", "--dir", str(not_a_dir), "--agents", "claude"],
+            ["inventory", "--dir", str(not_a_dir)],
+            ["inject", "--dir", str(missing_dir), "--agents", "agents"],
+            ["validate", "--dir", str(missing_dir)],
+        ):
+            with self.subTest(cmd=subcmd_args):
+                code, _o, _e = QuietResult.run(scaffold_rules.main, subcmd_args)
+                self.assertEqual(code, 2)
+
+    def test_directory_collisions_and_unwritable_eject_return_exit_2(self):
+        QuietResult.run(scaffold_rules.main, ["init", "--dir", str(self.test_dir), "--name", "col"])
+        (self.test_dir / "CLAUDE.md").mkdir()
+
+        c_inj, _o1, e1 = QuietResult.run(
+            scaffold_rules.main, ["inject", "--dir", str(self.test_dir), "--agents", "claude"]
+        )
+        self.assertEqual(c_inj, 2)
+        self.assertIn("directory", e1)
+
+        c_ej, _o2, e2 = QuietResult.run(
+            scaffold_rules.main, ["eject", "--dir", str(self.test_dir), "--agents", "claude"]
+        )
+        self.assertEqual(c_ej, 2)
+        self.assertIn("directory", e2)
+
+        c_aud, out_aud, _e3 = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(self.test_dir), "--agents", "claude"]
+        )
+        self.assertEqual(c_aud, 1)
+        self.assertIn("found a directory", out_aud)
+
+        if os.name == "posix" and os.geteuid() != 0:
+            ro_proj = self.test_dir / "ro_proj"
+            QuietResult.run(scaffold_rules.main, ["init", "--dir", str(ro_proj), "--name", "ro"])
+            QuietResult.run(scaffold_rules.main, ["inject", "--dir", str(ro_proj), "--agents", "cursor"])
+            rules_dir = ro_proj / ".cursor" / "rules"
+            self.chmod_restore.append((rules_dir, 0o755))
+            os.chmod(rules_dir, 0o555)
+            c_ro, _o4, e4 = QuietResult.run(
+                scaffold_rules.main, ["eject", "--dir", str(ro_proj), "--agents", "cursor"]
+            )
+            self.assertEqual(c_ro, 2)
+            self.assertIn("Cannot delete", e4)
+
+    def test_corrupted_markers_audit_eject_and_inject_normalization(self):
+        cases = {
+            "reversed": (
+                "# Header\n<!-- RULES END -->\njunk\n<!-- RULES START -->\nstale\n# Footer\n"
+            ),
+            "duplicate": (
+                "# Header\n<!-- RULES START -->\nold1\n<!-- RULES END -->\n"
+                "# Middle\n<!-- RULES START -->\nold2\n<!-- RULES END -->\n# Footer\n"
+            ),
+            "trailing_unclosed": (
+                "# Header\n<!-- RULES START -->\nold1\n<!-- RULES END -->\n"
+                "# Middle\n<!-- RULES START -->\njunk without end\n"
+            ),
+        }
+        for name, broken_text in cases.items():
+            with self.subTest(case=name):
+                proj = self.test_dir / f"case_{name}"
+                QuietResult.run(scaffold_rules.main, ["init", "--dir", str(proj), "--name", "corrupt"])
+                claude = proj / "CLAUDE.md"
+                claude.write_text(broken_text, encoding="utf-8")
+
+                c_aud, out_aud, _e_aud = QuietResult.run(
+                    scaffold_rules.main, ["audit", "--dir", str(proj), "--agents", "claude"]
+                )
+                self.assertEqual(c_aud, 1)
+                self.assertIn("corrupted", out_aud)
+
+                c_ej, _o_ej, e_ej = QuietResult.run(
+                    scaffold_rules.main, ["eject", "--dir", str(proj), "--agents", "claude"]
+                )
+                self.assertEqual(c_ej, 0)
+                self.assertIn("[WARN]", e_ej)
+                self.assertEqual(claude.read_text(encoding="utf-8"), broken_text)
+
+                c_inj, _o_inj, e_inj = QuietResult.run(
+                    scaffold_rules.main, ["inject", "--dir", str(proj), "--agents", "agents,claude"]
+                )
+                self.assertEqual(c_inj, 0, e_inj)
+
+                fixed = claude.read_text(encoding="utf-8")
+                self.assertEqual(fixed.count(scaffold_rules.DEFAULT_START_MARKER), 1)
+                self.assertEqual(fixed.count(scaffold_rules.DEFAULT_END_MARKER), 1)
+                self.assertLess(
+                    fixed.find(scaffold_rules.DEFAULT_START_MARKER),
+                    fixed.find(scaffold_rules.DEFAULT_END_MARKER),
+                )
+                self.assertIn("# Header", fixed)
+
+                c_aud2, out2, err2 = QuietResult.run(
+                    scaffold_rules.main, ["audit", "--dir", str(proj), "--strict"]
+                )
+                self.assertEqual(c_aud2, 0, out2 + err2)
+
+    def test_audit_pointer_hub_drift_corruption_and_edge_cases(self):
+        QuietResult.run(scaffold_rules.main, ["init", "--dir", str(self.test_dir), "--name", "hub"])
+
+        # Right after init, AGENTS.md exists with no managed block yet
+        c_init_aud, out_init_aud, _e = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(self.test_dir)]
+        )
+        self.assertEqual(c_init_aud, 0)
+        self.assertIn("no managed rules blocks found", out_init_aud)
+
+        # Pointer mode setup
+        QuietResult.run(
+            scaffold_rules.main,
+            ["inject", "--dir", str(self.test_dir), "--agents", "agents,claude", "--mode", "pointer", "--strict"],
+        )
+
+        # Drift AGENTS.md by editing constitution without re-injecting
+        const_path = self.test_dir / ".specify" / "memory" / "constitution.md"
+        orig_const = const_path.read_text(encoding="utf-8")
+        const_path.write_text(
+            orig_const.replace(
+                "## Core Principles\n",
+                "## Core Principles\n\n### 0. Added Rule\n- All callers MUST log request IDs.\n",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        c_drift, out_drift, _ed = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(self.test_dir), "--agents", "claude"]
+        )
+        self.assertEqual(c_drift, 1)
+        self.assertIn("AGENTS.md", out_drift)
+        self.assertIn("out of sync", out_drift)
+
+        # Corrupt AGENTS.md markers -> audit --agents claude catches hub corruption
+        (self.test_dir / "AGENTS.md").write_text("<!-- RULES START -->\nbroken\n", encoding="utf-8")
+        c_corr, out_corr, _ec = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(self.test_dir), "--agents", "claude"]
+        )
+        self.assertEqual(c_corr, 1)
+        self.assertIn("corrupted", out_corr)
+
+        # Restore sync then test empty --agents, strict missing target, strict max-tokens
+        const_path.write_text(orig_const, encoding="utf-8")
+        (self.test_dir / "AGENTS.md").write_text("# Entry\n", encoding="utf-8")
+        QuietResult.run(
+            scaffold_rules.main,
+            ["inject", "--dir", str(self.test_dir), "--agents", "agents,claude", "--mode", "pointer", "--strict"],
+        )
+
+        for empty_arg in ("", "   "):
+            c_emp, out_emp, _ee = QuietResult.run(
+                scaffold_rules.main, ["audit", "--dir", str(self.test_dir), "--agents", empty_arg]
+            )
+            self.assertEqual(c_emp, 1)
+            self.assertIn("No agent targets specified", out_emp)
+
+        c_miss, out_miss, err_miss = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(self.test_dir), "--agents", "gemini", "--strict"]
+        )
+        self.assertEqual(c_miss, 1)
+        self.assertIn("does not exist", err_miss)
+
+        c_tok, _ot, err_tok = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(self.test_dir), "--max-tokens", "10", "--strict"]
+        )
+        self.assertEqual(c_tok, 1)
+        self.assertIn("tokens", err_tok)
+
+        # Escaping @../secret.md inside CLAUDE.md fails audit
+        claude_text = (self.test_dir / "CLAUDE.md").read_text(encoding="utf-8")
+        (self.test_dir / "CLAUDE.md").write_text(claude_text + "\n@../secret.md\n", encoding="utf-8")
+        c_at, out_at, _ea = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(self.test_dir), "--agents", "claude"]
+        )
+        self.assertEqual(c_at, 1)
+        self.assertIn("escapes project root", out_at)
+
+        # Broken Rules Source of Truth reference in standalone AGENTS.md fails audit
+        agents_text = (self.test_dir / "AGENTS.md").read_text(encoding="utf-8")
+        (self.test_dir / "AGENTS.md").write_text(
+            agents_text.replace(".specify/memory/constitution.md", ".specify/memory/MISSING.md"),
+            encoding="utf-8",
+        )
+        c_src, out_src, _es = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(self.test_dir), "--agents", "agents"]
+        )
+        self.assertEqual(c_src, 1)
+        self.assertIn("broken source reference", out_src)
+
+        # Strict 0-principle constitution warning fails audit; non-UTF-8 constitution returns exit 2 even with 0 context files
+        empty_ctx_proj = self.test_dir / "empty_ctx"
+        QuietResult.run(scaffold_rules.main, ["init", "--dir", str(empty_ctx_proj), "--name", "zero"])
+        (empty_ctx_proj / "AGENTS.md").unlink()
+        (empty_ctx_proj / ".specify" / "memory" / "constitution.md").write_text(
+            "# Blank\nVersion: 1.0.0\n", encoding="utf-8"
+        )
+        c_zero, _oz, err_z = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(empty_ctx_proj), "--strict"]
+        )
+        self.assertEqual(c_zero, 1)
+        self.assertIn("No principles extracted", err_z)
+
+        (empty_ctx_proj / ".specify" / "memory" / "constitution.md").write_bytes("中文GBK".encode("gbk"))
+        c_gbk, _og, err_g = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(empty_ctx_proj)]
+        )
+        self.assertEqual(c_gbk, 2)
+        self.assertIn("not valid UTF-8", err_g)
+
+    def test_markdown_link_fence_and_code_span_parsing(self):
+        QuietResult.run(scaffold_rules.main, ["init", "--dir", str(self.test_dir), "--name", "mdparse"])
+        docs = self.test_dir / "docs"
+        docs.mkdir()
+        (docs / "guide(v1).md").write_text("# v1\n", encoding="utf-8")
+        (docs / "my guide.md").write_text("# space\n", encoding="utf-8")
+        (docs / "ok.md").write_text("# ok\n", encoding="utf-8")
+
+        (self.test_dir / "CLAUDE.md").write_text(
+            "# Notes\n"
+            "[parens](docs/guide(v1).md)\n"
+            "[spaces](<docs/my guide.md>)\n"
+            "[single quote](docs/ok.md 'single quoted title')\n"
+            "Inline code `[fake](missing.md)` should be ignored.\n"
+            "<!-- [commented](missing.md) should be ignored -->\n"
+            "```inline [span](missing.md)``` is inline, not a code fence.\n",
+            encoding="utf-8",
+        )
+        c_ok, out_ok, err_ok = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(self.test_dir), "--strict"]
+        )
+        self.assertEqual(c_ok, 0, out_ok + err_ok)
+
+        # After a single-line triple-backtick inline span, a real broken link must still be caught
+        with (self.test_dir / "CLAUDE.md").open("a", encoding="utf-8") as fh:
+            fh.write("[real](MISSING_AFTER_SPAN.md)\n")
+        c_after, out_after, _ = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(self.test_dir), "--agents", "claude"]
+        )
+        self.assertEqual(c_after, 1)
+        self.assertIn("MISSING_AFTER_SPAN.md", out_after)
+
+        # Nested badge link wrapping a broken target and uppercase @MISSING.MD
+        (self.test_dir / "CLAUDE.md").write_text(
+            "[![badge](https://example.com/b.svg)](docs/missing_badge_target.md)\n"
+            "@MISSING.MD\n",
+            encoding="utf-8",
+        )
+        c_bad, out_bad, _ = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(self.test_dir), "--agents", "claude"]
+        )
+        self.assertEqual(c_bad, 1)
+        self.assertIn("missing_badge_target.md", out_bad)
+        self.assertIn("MISSING.MD", out_bad)
+
+    def test_cli_normalization_truncation_rationale_and_validators(self):
+        QuietResult.run(scaffold_rules.main, ["init", "--dir", str(self.test_dir), "--name", "norm"])
+        const_path = self.test_dir / ".specify" / "memory" / "constitution.md"
+        const_path.write_text(
+            "# Demo Constitution\nSemVer: 1.0.0\n\n"
+            "## Core Principles\n\n"
+            "### I. Clarity\n"
+            "- 核心代码 MUST 保持模块职责清晰。\n"
+            "架构理由如下：为了控制长期维护成本。\n",
+            encoding="utf-8",
+        )
+
+        # Chinese rationale without ASCII space passes validate and is excluded from summary
+        c_val, out_v, err_v = QuietResult.run(
+            scaffold_rules.main, ["validate", "--dir", str(self.test_dir)]
+        )
+        self.assertEqual(c_val, 0, out_v + err_v)
+        summary, principles, _lang = scaffold_rules.build_summary_content(
+            const_path.read_text(encoding="utf-8"), ".specify/memory/constitution.md"
+        )
+        self.assertEqual(len(principles), 1)
+        self.assertNotIn("架构理由如下", summary)
+
+        # Normalized ./ prefix in inject aligns with default path in audit
+        c_inj, _oi, ei = QuietResult.run(
+            scaffold_rules.main,
+            [
+                "inject",
+                "--dir", str(self.test_dir),
+                "--agents", "agents,claude",
+                "--constitution-path", "./.specify/memory/constitution.md",
+                "--strict",
+            ],
+        )
+        self.assertEqual(c_inj, 0, ei)
+        c_aud, oa, ea = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(self.test_dir), "--strict"]
+        )
+        self.assertEqual(c_aud, 0, oa + ea)
+
+        # --max-rule-len 1 and 2 must respect strict upper bound without negative slice
+        for limit in (1, 2):
+            _s, data, _l = scaffold_rules.build_summary_content(
+                const_path.read_text(encoding="utf-8"),
+                ".specify/memory/constitution.md",
+                max_rule_len=limit,
+                warn_on_truncate=False,
+            )
+            self.assertLessEqual(len(data[0][1][0]), limit)
+
+        # Negative numeric CLI args rejected with exit 2
+        for bad_cli in (
+            ["inject", "--dir", str(self.test_dir), "--agents", "claude", "--max-rule-len", "-1"],
+            ["audit", "--dir", str(self.test_dir), "--max-rule-len", "-1"],
+            ["audit", "--dir", str(self.test_dir), "--max-entry-lines", "-1"],
+            ["audit", "--dir", str(self.test_dir), "--max-tokens", "-1"],
+        ):
+            with self.subTest(args=bad_cli), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as ctx:
+                    scaffold_rules.main(bad_cli)
+                self.assertEqual(ctx.exception.code, 2)
+
+        # VSCODE_GIT_ASKPASS_MAIN boundary matching vs false positive substring
+        self.assertEqual(
+            scaffold_rules.detect_active_agents(
+                env={
+                    "CURSOR_THEME": "Adwaita",
+                    "VSCODE_GIT_ASKPASS_MAIN": "/Users/traeger/.vscode/askpass.sh",
+                }
+            ),
+            [],
+        )
+        detected_real = [
+            a
+            for a, _ in scaffold_rules.detect_active_agents(
+                env={
+                    "VSCODE_GIT_ASKPASS_MAIN": "/Applications/Trae.app/Contents/askpass.sh",
+                    "VSCODE_GIT_ASKPASS_EXTRA_ARGS": "--helper=/opt/cursor/askpass.sh",
+                }
+            )
+        ]
+        self.assertIn("trae", detected_real)
+        self.assertIn("cursor", detected_real)
+
+        # FILE_ONLY_SIGNATURES must ignore directories named AGENTS.md or CLAUDE.md
+        dir_sigs = self.test_dir / "dir_sigs"
+        dir_sigs.mkdir()
+        (dir_sigs / "AGENTS.md").mkdir()
+        (dir_sigs / "CLAUDE.md").mkdir()
+        self.assertEqual(scaffold_rules.detect_agent_signatures(dir_sigs), {})
+
+    def test_inventory_tool_configs_arch_docs_truncation_and_closing_hints(self):
+        # 1. Tool config only -> brownfield
+        tool_repo = self.test_dir / "tool_only"
+        (tool_repo / ".cursor").mkdir(parents=True)
+        rep_tool = scaffold_rules.collect_project_inventory(tool_repo, env={})
+        self.assertEqual(rep_tool["recommended_mode"], "brownfield")
+
+        # 2. Architecture doc only -> brownfield
+        arch_repo = self.test_dir / "arch_only"
+        arch_repo.mkdir()
+        (arch_repo / "ARCHITECTURE.md").write_text("# Arch\n", encoding="utf-8")
+        rep_arch = scaffold_rules.collect_project_inventory(arch_repo, env={})
+        self.assertEqual(rep_arch["recommended_mode"], "brownfield")
+
+        # 3. Walk truncation at >5000 files escalates to brownfield and warns
+        big_repo = self.test_dir / "big_repo"
+        big_repo.mkdir()
+        fake_walk = [(str(big_repo), [], [f"asset_{i}.txt" for i in range(5005)])]
+        with mock.patch.object(os, "walk", return_value=fake_walk):
+            c_big, out_big, err_big = QuietResult.run(
+                scaffold_rules.main, ["inventory", "--dir", str(big_repo), "--json"]
+            )
+        self.assertEqual(c_big, 0)
+        self.assertIn("[WARN]", err_big)
+        parsed = json.loads(out_big)
+        self.assertTrue(parsed["walk_truncated"])
+        self.assertEqual(parsed["recommended_mode"], "brownfield")
+
+        # 4. Mode-specific closing reminders in human-readable inventory output
+        green_repo = self.test_dir / "green_repo"
+        green_repo.mkdir()
+        c_g, out_g, _eg = QuietResult.run(
+            scaffold_rules.main, ["inventory", "--dir", str(green_repo)]
+        )
+        self.assertEqual(c_g, 0)
+        self.assertIn("greenfield workspace detected", out_g)
+        self.assertNotIn("live / leftover / ghost", out_g)
+
+        light_repo = self.test_dir / "light_repo"
+        light_repo.mkdir()
+        (light_repo / "app.py").write_text("print(1)\n", encoding="utf-8")
+        c_l, out_l, _el = QuietResult.run(
+            scaffold_rules.main, ["inventory", "--dir", str(light_repo)]
+        )
+        self.assertEqual(c_l, 0)
+        self.assertIn("trivial footprint detected", out_l)
+        self.assertNotIn("live / leftover / ghost", out_l)
+
+    def test_init_lang_en_and_pointer_strict_unmanaged(self):
+        en_proj = self.test_dir / "en_proj"
+        c_init, _oi, ei = QuietResult.run(
+            scaffold_rules.main,
+            ["init", "--dir", str(en_proj), "--lang", "en", "--name", "en-tool"],
+        )
+        self.assertEqual(c_init, 0, ei)
+
+        const_en = (en_proj / ".specify" / "memory" / "constitution.md").read_text(encoding="utf-8")
+        agents_en = (en_proj / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("Engineered software project", const_en)
+        self.assertIn("## Where Things Live", agents_en)
+        self.assertIn("Engineered software project", agents_en)
+
+        self.assertEqual(
+            QuietResult.run(scaffold_rules.main, ["validate", "--dir", str(en_proj)])[0],
+            0,
+        )
+
+        # inject --mode pointer --strict without 'agents' must abort while AGENTS.md is unmanaged
+        c_ptr_fail, _op, ep = QuietResult.run(
+            scaffold_rules.main,
+            ["inject", "--dir", str(en_proj), "--agents", "claude", "--mode", "pointer", "--strict"],
+        )
+        self.assertEqual(c_ptr_fail, 1)
+        self.assertIn("Injection aborted due to --strict flag", ep)
+        self.assertFalse((en_proj / "CLAUDE.md").exists())
+
+        # Including 'agents' succeeds and passes strict audit
+        c_ptr_ok, _ook, eok = QuietResult.run(
+            scaffold_rules.main,
+            ["inject", "--dir", str(en_proj), "--agents", "agents,claude", "--mode", "pointer", "--strict"],
+        )
+        self.assertEqual(c_ptr_ok, 0, eok)
+        c_aud, oa, ea = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(en_proj), "--strict"]
+        )
+        self.assertEqual(c_aud, 0, oa + ea)
 
 
 if __name__ == "__main__":

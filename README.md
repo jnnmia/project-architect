@@ -48,6 +48,9 @@ Project Architect 将技术选型与架构原则沉淀为结构化的核心规�
 ### 3. 指标选型与流程自检 (Data-Driven Tradeoffs & Checkpoints)
 选型围绕冷启动时延、内存开销、二进制体积等具体数据进行权衡。方案模板内置自检项，要求改动符合分层与测试要求。
 
+### 4. 新建 / 存量双模与冷启动审计 (Dual-Mode & Walk Test)
+支持**新建（Greenfield）**与**存量接入（Brownfield）**双路径（配合防过度脚手架守卫，不为 1~2 个文件的轻量脚本强行生成全套模板）：接入既有仓库时先用只读 `inventory` 盘点并按 `live / leftover / ghost` 分类确认后再收敛，最后以 `audit` 验证无断链、无漂移且 L0 路由入口保持精简。
+
 ---
 
 ## 支持的 AI 工具
@@ -76,12 +79,12 @@ Project Architect 将技术选型与架构原则沉淀为结构化的核心规�
 1. **先探测** —— `scaffold_rules.py detect` 自动识别当前环境正在使用的 Agent 工具，并扫描工程里各工具的落盘痕迹。**严格只读，不写任何文件。**
 2. **再确认** —— 优先推荐识别到的当前 Agent 工具，结合工程历史痕迹向用户确认。**探测与识别是推荐依据，不是越权授权**：
    扫到痕迹绝不等于可以往那里写；而全新工程且无活跃标记时恰恰是最必须问的情况。
-3. **只注入确认过的** —— `--agents` 只带确认过的键（支持直接填 `auto` 自动绑定当前活跃工具及工程已有痕迹）。没被提到的工具一个都不碰，**即使探测到了**。
+3. **只注入确认过的** —— `--agents` 只带确认过的键（只有在用户明确同意采用 `detect` 展示的范围后，才可使用 `current` 或 `auto` 作为快捷参数）。没被提到的工具一个都不碰，**即使探测到了**。
 
 `AGENTS.md` 是例外：它是跨工具通用入口，`init` 本来就会创建，因此可作默认随附项。
 其余 8 个目标一律逐个确认。
 
-正因如此，`--agents` **没有默认值** —— 省略会直接报错（退出码 `2`），而不是静默注入一整套规则文件。可通过显式传入 `--agents auto` 声明自动绑定活跃与已有工具。
+正因如此，`--agents` **没有默认值** —— 省略会直接报错（退出码 `2`），而不是静默注入一整套规则文件。`--agents current` 与 `--agents auto` 仅用于在用户确认范围后显式绑定对应目标，不可跳过确认步骤。
 
 ---
 
@@ -197,10 +200,10 @@ Project Architect 支持两种使用模式：你可以把它当作 AI 助手的�
 - lint: golangci-lint run
 
 <!-- RULES START -->
-## Project Governance & Principles (Automated)
-Rules Source of Truth: `.specify/memory/constitution.md`
+## 项目治理与核心原则（自动生成）
+规则事实源： `.specify/memory/constitution.md`
 
-### Core Architectural & Quality Invariants:
+### 核心架构与质量不变量：
 #### 1. 静态编译
 - 核心逻辑 MUST 编译为零动态依赖的单个静态二进制文件。
 #### 2. 分层单向解耦
@@ -208,10 +211,10 @@ Rules Source of Truth: `.specify/memory/constitution.md`
 #### 3. 错误结构化
 - 转换失败 MUST 返回包含源文件行号的结构化错误，禁止 panic。
 
-### Engineering Checkpoints:
-1. Verify proposed plans against core project rules.
-2. Maintain automated test coverage for critical business logic.
-3. Keep rule updates within boundary markers without overwriting custom configurations.
+### 工程卡点：
+1. 方案推进前 MUST 对照项目核心规则自检。
+2. 核心业务逻辑 MUST 保持自动化测试覆盖。
+3. 规则更新 MUST 只落在边界标记内，不得覆盖自定义配置。
 <!-- RULES END -->
 ```
 
@@ -222,7 +225,7 @@ Rules Source of Truth: `.specify/memory/constitution.md`
 适合 CI/CD 流程、无 Agent 会话环境或偏好终端操作的开发者。
 
 #### 环境准备
-- Python 3.8+（仅需 Python 标准库，零第三方 pip 依赖）。
+- Python 3.9+（仅需 Python 标准库，零第三方 pip 依赖）。
 - Git。
 
 > **命令一律在 skill 根目录执行。** `scaffold_rules.py` 依据自身位置定位模板资源，
@@ -232,16 +235,18 @@ Rules Source of Truth: `.specify/memory/constitution.md`
 > 模板资源与脚本同级放在 `assets/templates/`，因此不支持 `pip install` / `pipx install`
 > ——请克隆仓库（或以 skill 方式安装）后原地调用脚本。
 
-#### 6 步终端流水线
+#### 7 步终端流水线
  
 ```bash
-# 步骤 1：探测工程里已有哪些 AI 工具的痕迹 (detect，只读)
-# 每个支持的工具各输出一行；不写任何文件。默认退出码 0，加 --fail-if-empty 时在无痕迹时退出 1。
+# 步骤 1：只读盘点与工具探测 (inventory + detect，只读)
+# 存量项目先跑 inventory（支持 --json）判断规模、技术栈与现有规则状态；detect 探测当前活跃 Agent 与落盘痕迹。
+python scripts/scaffold_rules.py inventory \
+  --dir /path/to/project
 python scripts/scaffold_rules.py detect \
   --dir /path/to/project
 
-# 步骤 2：初始化底线规则与工作规划模板 (init)
-# 创建 .specify/memory/constitution.md、需求设计模板与基线 AGENTS.md
+# 步骤 2：初始化底线规则、L0 路由入口 AGENTS.md 与工作规划模板 (init)
+# 创建 .specify/memory/constitution.md、需求设计模板与 L0 路由入口 AGENTS.md（英文项目可加 --lang en，默认 zh）
 python scripts/scaffold_rules.py init \
   --dir /path/to/project \
   --name "my-service" \
@@ -255,19 +260,26 @@ python scripts/scaffold_rules.py validate \
 
 # 步骤 4：先预览注入范围 (inject --dry-run)
 # 列出每个目标文件是新建还是更新、以及字节增量；不写任何文件。
-# --agents 必填：只填用户确认过的工具，严禁填成全部支持项。
+# --agents 必填：只填用户确认过的工具，严禁填成全部支持项（确认后可使用 --agents current 或 --agents auto；
+# 可选 --mode pointer 写入轻量指针，此时 --agents 需包含 agents 或已存在纳管的 AGENTS.md）。
 python scripts/scaffold_rules.py inject \
   --dir /path/to/project \
   --agents "agents,claude,cursor" \
   --strict --dry-run
 
-# 步骤 5：预览无误后真正落盘 (可传 --max-rule-len 控制截断，0 为不截断)
+# 步骤 5：预览无误后真正落盘 (可传 --max-rule-len 控制截断，0 为不截断；--mode pointer 仅在 AGENTS.md 保留完整摘要)
 python scripts/scaffold_rules.py inject \
   --dir /path/to/project \
   --agents "agents,claude,cursor" \
   --strict
 
-# 步骤 6：逆向清理与回滚 (eject，支持 --dry-run)
+# 步骤 6：上下文审计 (audit，只读)
+# 检查相对链接与 @import 可解析性、成对标记完整性、与宪法的同步漂移及上下文体积预算
+# 可选：--agents "<子集>"、--max-entry-lines 120、--max-tokens 4000、--max-rule-len 200、--strict
+python scripts/scaffold_rules.py audit \
+  --dir /path/to/project
+
+# 步骤 7：逆向清理与回滚 (eject，支持 --dry-run、--agents current / --agents auto)
 # 安全剥离生命周期标记块；若文件无用户手写内容则直接移除文件并清理空父目录。
 python scripts/scaffold_rules.py eject \
   --dir /path/to/project \
@@ -284,9 +296,9 @@ python scripts/scaffold_rules.py eject \
 
 | 码 | 含义 |
 |---|---|
-| `0` | 成功（含 `detect` 探测为空时的默认返回） |
-| `1` | 规则层失败：校验不通过、`--strict` 下未提取到任何原则、`--agents` 中出现无法识别的键、`detect --fail-if-empty` 未发现任何工具痕迹 |
-| `2` | I/O 失败（宪法不可读/不可写、模板资源缺失、目标文件非 UTF-8）、`--constitution-path` 逃出项目根目录，或缺少必填的 `--agents` |
+| `0` | 成功（含 `detect`、`inventory` 探测为空时的默认返回） |
+| `1` | 规则层失败：校验不通过、`audit` 发现断链/漂移/标记损坏/空 `--agents`（或 `--strict` 下触发体积、缺失目标或 0 原则告警）、`inject --strict` 下未提取到任何原则或 `--mode pointer` 缺少已纳管的 `AGENTS.md`、`--agents` 中出现无法识别的键、`detect --fail-if-empty` 未发现工具痕迹（或附带 `--active-only` 时未检测到活跃 Agent） |
+| `2` | I/O 或参数失败：目标 `--dir` 不存在或为普通文件、宪法/目标文件不可读或不可写（含路径为目录、非 UTF-8）、模板资源缺失、`--constitution-path` 或符号链接逃出项目根目录、缺少必填 `--agents` 或数值参数为负 |
 
 所有生成文件统一为 **UTF-8 无 BOM + LF 换行**，同一输入在 Windows 与 Linux 上产出字节一致。
 
@@ -301,14 +313,24 @@ $ python scripts/scaffold_rules.py init --dir ./md2pdf --name "md2pdf" --purpose
 [CREATED] Baseline AGENTS.md created at: ./md2pdf/AGENTS.md
 [SUCCESS] Project rule scaffolding complete.
 
-$ python scripts/scaffold_rules.py inject --dir ./md2pdf --agents "agents,claude,cursor"
-[INJECTED] Updated agent context: ./md2pdf/AGENTS.md
-[INJECTED] Updated agent context: ./md2pdf/CLAUDE.md
-[INJECTED] Updated agent context: ./md2pdf/.cursor/rules/project-rules.mdc
-[SUCCESS] Successfully injected rules into 3 agent file(s).
-
 $ python scripts/scaffold_rules.py validate --dir ./md2pdf
 [PASS] Constitution './md2pdf/.specify/memory/constitution.md' meets all governance criteria.
+
+$ python scripts/scaffold_rules.py inject --dir ./md2pdf --agents "agents,claude,cursor" --strict --dry-run
+[DRY-RUN] would update ./md2pdf/AGENTS.md (812 -> 1840 bytes, +1028)
+[DRY-RUN] would create ./md2pdf/CLAUDE.md (0 -> 960 bytes, +960)
+[DRY-RUN] would create ./md2pdf/.cursor/rules/project-rules.mdc (0 -> 991 bytes, +991)
+[SUCCESS] Preview complete: 3 agent file(s) would be affected.
+[DRY-RUN] Nothing was written. Re-run without --dry-run to apply.
+
+$ python scripts/scaffold_rules.py inject --dir ./md2pdf --agents "agents,claude,cursor" --strict
+[UPDATED] agent context: ./md2pdf/AGENTS.md
+[CREATED] agent context: ./md2pdf/CLAUDE.md
+[CREATED] agent context: ./md2pdf/.cursor/rules/project-rules.mdc
+[SUCCESS] Successfully injected rules into 3 agent file(s).
+
+$ python scripts/scaffold_rules.py audit --dir ./md2pdf
+[PASS] Audited 3 agent context file(s): links valid, 3 managed rules block(s) in sync.
 ```
 
 ---
@@ -318,8 +340,8 @@ $ python scripts/scaffold_rules.py validate --dir ./md2pdf
 ```text
 project-architect/
 ├── SKILL.md                          # Skill 规范元数据与核心决策流程
-├── README.md                         # 英文版说明
-├── README.zh-CN.md                   # 简体中文使用说明
+├── README.md                         # 简体中文使用说明
+├── README.en.md                      # 英文版说明
 ├── LICENSE                           # MIT 开源许可证
 ├── CONTRIBUTING.md                   # 协作规范与贡献流程
 ├── pyproject.toml                    # 项目元数据与 pytest 参数（非 pip 安装包）
@@ -328,16 +350,20 @@ project-architect/
 ├── scripts/
 │   └── scaffold_rules.py             # 规则脚手架与多 Agent 标记注入引擎
 ├── references/
+│   ├── agent-rules-mapping.md        # 主流 AI 上下文文件映射详情
+│   ├── brownfield-adoption-guide.md  # 存量仓库盘点、三维分类与收敛指南
 │   ├── constitution-guide.md         # 底线规则编写指南与案例
-│   ├── tech-stack-decision-matrix.md # 量化技术栈选型矩阵
-│   └── agent-rules-mapping.md        # 主流 AI 上下文文件映射详情
+│   └── tech-stack-decision-matrix.md # 量化技术栈选型矩阵
 ├── assets/templates/
+│   ├── agents-template.en.md         # 英文版 L0 统一路由入口模板
+│   ├── agents-template.md            # L0 统一路由入口 AGENTS.md 模板
+│   ├── constitution-template.en.md   # 英文版底线规则初始化模板
 │   ├── constitution-template.md      # 底线规则初始化模板
 │   ├── plan-template.md              # 带规则凭据审查的方案模板
 │   ├── spec-template.md              # 需求规格说明模板
 │   └── tasks-template.md             # 任务拆解与测试驱动模板
 ├── tests/
-│   └── test_scaffold_rules.py        # 单元测试套件（覆盖 init/inject/validate）
+│   └── test_scaffold_rules.py        # 单元测试套件（覆盖 init/detect/inventory/inject/audit/eject/validate）
 └── examples/minimal-cli/             # 真实轻量 CLI 小工具落地完整范例
 ```
 
@@ -371,8 +397,14 @@ pytest -v
 
 | 版本 | 发布日期 | 变更说明 |
 |---|---|---|
-| **v1.2.1** | 2026-10-14 | 支持自动识别当前正在使用的 Agent 工具（检测 `CLAUDE_CODE`、`CURSOR_AGENT`、`ANTIGRAVITY_AGENT`、`GEMINI_CLI`、`WINDSURF_AGENT`、`TRAE_AGENT` 等环境变量与运行时特征）；`detect` 增加 `--active-only` 查询标志；`inject` / `eject` 原生支持 `--agents auto`（自动解析当前活跃 Agent + 工程已有痕迹）与 `--agents current`。 |
+| **v1.2.1** | 2026-10-15 | 支持自动识别当前正在使用的 Agent 工具（检测 `CLAUDE_CODE`、`CURSOR_AGENT`、`ANTIGRAVITY_AGENT`、`GEMINI_CLI`、`WINDSURF_AGENT`、`TRAE_AGENT` 等环境变量与运行时特征）；`detect` 增加 `--active-only` 查询标志；`inject` / `eject` 原生支持 `--agents auto`（自动解析当前活跃 Agent + 工程已有痕迹）与 `--agents current`。 |
 | **v1.2.0** | 2026-09-18 | 新增逆向回滚与清理子命令 eject（支持精确剥离标记块与 --dry-run）；扩充开源 Agent 生态，原生支持 Cline（.clinerules）与 Continue（.continue/prompts/project-rules.md）；detect 探测在无痕迹时默认退出码优化为 0（新增 --fail-if-empty 满足严格门禁）；validate 全面兼容纯中文项目强断言词（必须/严禁/不得/禁止）与架构理由词；inject 新增 --max-rule-len 弹性参数（默认 200，支持 0 不截断）。测试用例 61 → 68。 |
 | **v1.1.0** | 2026-09-18 | 新增只读 `detect` 子命令与 `--dry-run` 注入预览；`inject` 的 `--agents` 改为必填，不再有隐式默认值，杜绝向未使用的工具写入规则文件。修复跨平台产出一致性（UTF-8/LF，Windows 与 Linux 字节一致）、堵住 `--constitution-path` 逃出项目根目录、支持以二级标题编写的宪法解析。不再声明 `pip install` 为受支持的安装渠道。测试用例 13 → 61。 |
 | **v1.0.1** | 2026-09-15 | 优化核心描述与规则模板语体，去除 AI 浮夸套话，精简注入提示词并完善自检项。 |
 | **v1.0.0** | 2026-09-15 | 初始正式版本发布。包含五阶段架构设计流、规则脚手架、多 Agent 标记注入、自动化测试套件、开源文档与示例工程。 |
+
+---
+
+## 开源协议
+
+本项目基于 [MIT License](./LICENSE) 开源发布。

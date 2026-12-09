@@ -11,10 +11,10 @@
 
 
 <!-- RULES START -->
-## Project Governance & Principles (Automated)
-Rules Source of Truth: `.specify/memory/constitution.md`
+## 项目治理与核心原则（自动生成）
+规则事实源： `.specify/memory/constitution.md`
 
-### Core Architectural & Quality Invariants:
+### 核心架构与质量不变量：
 #### 1. 架构分离与单一职责 (Architectural Separation & Single Responsibility)
 - 系统各层之间 MUST 保持单向依赖与解耦，严禁跨层反向调用或循环依赖。
 - 业务逻辑 MUST 与传输协议、界面展现（CLI/Web/GUI）严格分离，保持核心逻辑独立可测。
@@ -32,8 +32,8 @@ Rules Source of Truth: `.specify/memory/constitution.md`
 - 所有涉及文件系统与外部输入的操作 MUST 防御路径穿越、非法注入与权限越权。
 - 核心能力与辅助脚本 MUST 保持跨平台兼容性，严禁硬编码特定平台独占的不可移植特性。
 
-### Engineering Checkpoints:
-1. Verify proposed plans against core project rules.
-2. Maintain automated test coverage for critical business logic.
-3. Keep rule updates within boundary markers without overwriting custom configurations.
+### 工程卡点：
+1. 方案推进前 MUST 对照项目核心规则自检。
+2. 核心业务逻辑 MUST 保持自动化测试覆盖。
+3. 规则更新 MUST 只落在边界标记内，不得覆盖自定义配置。
 <!-- RULES END -->

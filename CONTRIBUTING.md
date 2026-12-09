@@ -13,7 +13,7 @@ All contributions must adhere to the following design baselines:
 ## Development and Testing
 
 ### Setup Environment
-Requires Python 3.8 or higher. No third-party packages are required to run core tools.
+Requires Python 3.9 or higher. No third-party packages are required to run core tools.
 
 To run tests:
 ```bash

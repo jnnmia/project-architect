@@ -1,13 +1,33 @@
-# audioclip - Agent Governance
+# AGENTS.md — audioclip
 
-> 项目核心工程规范与底线规则定义于 [.specify/memory/constitution.md](./.specify/memory/constitution.md)。
+轻量无依赖音频切片与格式转换命令行工具
+
+## Where Things Live
+
+- [README.md](README.md) — 示例说明与校验命令
+- [constitution.md](.specify/memory/constitution.md) — 核心治理原则与事实源（不可违反约束）
+- [spec-template.md](templates/spec-template.md) — 功能规格与验收标准模板
+- [plan-template.md](templates/plan-template.md) — 架构方案与实施计划模板
+- [tasks-template.md](templates/tasks-template.md) — 任务拆解与验证卡点模板
+
+## Route by Task
+
+| 任务类型 | 先读 |
+| --- | --- |
+| 了解示例用途 | `README.md` |
+| 设计新功能 / 重构方案 | `constitution.md` -> `plan-template.md` |
+| 确认范围与验收标准 | `spec-template.md` -> `tasks-template.md` |
+
+## The One Rule
+
+改代码前对照下方注入原则与 `.specify/memory/constitution.md`，所有新约束优先沉淀到宪法后重新 `inject` 同步。
 
 
 <!-- RULES START -->
-## Project Governance & Principles (Automated)
-Rules Source of Truth: `.specify/memory/constitution.md`
+## 项目治理与核心原则（自动生成）
+规则事实源： `.specify/memory/constitution.md`
 
-### Core Architectural & Quality Invariants:
+### 核心架构与质量不变量：
 #### 1. 架构分离与单一职责 (Architectural Separation & Single Responsibility)
 - 系统各层之间 MUST 保持单向依赖与解耦，严禁跨层反向调用或循环依赖。
 - 业务逻辑 MUST 与传输协议、界面展现（CLI/Web/GUI）严格分离，保持核心逻辑独立可测。
@@ -25,8 +45,8 @@ Rules Source of Truth: `.specify/memory/constitution.md`
 - 所有涉及文件系统与外部输入的操作 MUST 防御路径穿越、非法注入与权限越权。
 - 核心能力与辅助脚本 MUST 保持跨平台兼容性，严禁硬编码特定平台独占的不可移植特性。
 
-### Engineering Checkpoints:
-1. Verify proposed plans against core project rules.
-2. Maintain automated test coverage for critical business logic.
-3. Keep rule updates within boundary markers without overwriting custom configurations.
+### 工程卡点：
+1. 方案推进前 MUST 对照项目核心规则自检。
+2. 核心业务逻辑 MUST 保持自动化测试覆盖。
+3. 规则更新 MUST 只落在边界标记内，不得覆盖自定义配置。
 <!-- RULES END -->

@@ -48,6 +48,9 @@ All injected rules are wrapped inside paired boundary markers (`<!-- RULES START
 ### 3. Data-Driven Tradeoffs & Checkpoints
 Subjective statements are rejected. Technology choices must cite measurable metrics: cold-start latency, memory overhead, binary footprint, or dependency count. Planning templates require concrete implementation evidence before proceeding to code generation.
 
+### 4. Dual-Mode Adoption & Walk Test
+Supports both **Greenfield** and **Brownfield** workflows with an explicit escalation guard against over-scaffolding trivial scripts. Existing repositories run read-only `inventory` first, classify assets as `live / leftover / ghost` before confirmation, and finish with `audit` to guarantee valid links, zero drift, and a lean L0 entry point.
+
 ---
 
 ## Supported AI Agents
@@ -81,16 +84,16 @@ So the target set is always a confirmed subset, in three steps:
    actually use. The scan and active detection are evidence and recommendations, not consent:
    finding a trace never authorises writing to it, and a brand-new project (no traces at all)
    is exactly when asking matters most.
-3. **Inject** — `--agents` carries only the keys you confirmed (or `--agents auto` to automatically
-   bind the active agent and on-disk traces). A tool you did not mention is never touched,
-   even if it was detected.
+3. **Inject** — `--agents` carries only the keys you confirmed (or `--agents current` /
+   `--agents auto` as explicit shortcuts only after the user confirms the detected scope).
+   A tool you did not mention is never touched, even if it was detected.
 
 `AGENTS.md` is the exception: it is the tool-agnostic entry point that `init` creates
 anyway, so it can ride along as a default. The other eight targets must each be confirmed.
 
 `--agents` has **no default value** for this reason. Omitting it is an error
-(exit code `2`) rather than a silent injection of a whole rule set. You may pass `--agents auto`
-to explicitly bind the active agent and discovered signatures.
+(exit code `2`) rather than a silent injection of a whole rule set. `--agents current`
+and `--agents auto` are explicit shortcuts to use only after confirming the scope with the user.
 
 ---
 
@@ -231,7 +234,7 @@ Rules Source of Truth: `.specify/memory/constitution.md`
 Suitable for CI/CD pipelines, headless environments, or developers who prefer command-line automation.
 
 #### Prerequisites
-- Python 3.8+ (standard library only; zero external pip dependencies).
+- Python 3.9+ (standard library only; zero external pip dependencies).
 - Git.
 
 > **Run every command from the skill root.** `scaffold_rules.py` locates its templates
@@ -243,16 +246,18 @@ Suitable for CI/CD pipelines, headless environments, or developers who prefer co
 > script, so `pip install` / `pipx install` are not supported — clone the repository
 > (or install it as a skill) and invoke the script in place.
 
-#### 6-Step Pipeline
+#### 7-Step Pipeline
  
 ```bash
-# Step 1: Detect which AI tools this project already shows traces of (detect, read-only)
-# Reports one line per supported tool; writes nothing. Exits 0 by default, or 1 if --fail-if-empty is set and no traces exist.
+# Step 1: Read-only inventory & tool detection (inventory + detect)
+# For existing repositories run inventory first (--json supported) to classify scale, stacks, and context state; detect checks active runtime agent and tool traces.
+python scripts/scaffold_rules.py inventory \
+  --dir /path/to/project
 python scripts/scaffold_rules.py detect \
   --dir /path/to/project
 
-# Step 2: Initialize ground rules and planning templates (init)
-# Generates .specify/memory/constitution.md, spec/plan/tasks templates, and baseline AGENTS.md
+# Step 2: Initialize ground rules, L0 router AGENTS.md, and planning templates (init)
+# Generates .specify/memory/constitution.md, spec/plan/tasks templates, and L0 router AGENTS.md (pass --lang en for English templates; default zh)
 python scripts/scaffold_rules.py init \
   --dir /path/to/project \
   --name "my-service" \
@@ -267,19 +272,26 @@ python scripts/scaffold_rules.py validate \
 
 # Step 4: Preview the injection (inject --dry-run)
 # Reports whether each target would be created or updated, with the size delta.
-# --agents is REQUIRED: list only the tools the user confirmed, never the full set.
+# --agents is REQUIRED: list only the tools the user confirmed (or --agents current / --agents auto after confirming scope;
+# pass --mode pointer for lightweight pointers — include 'agents' in --agents or keep a managed AGENTS.md).
 python scripts/scaffold_rules.py inject \
   --dir /path/to/project \
   --agents "agents,claude,cursor" \
   --strict --dry-run
 
-# Step 5: Apply for real, once the preview looks right (optionally pass --max-rule-len to control truncation, 0 disables)
+# Step 5: Apply for real, once the preview looks right (optionally pass --max-rule-len or --mode pointer to keep full summary only in AGENTS.md)
 python scripts/scaffold_rules.py inject \
   --dir /path/to/project \
   --agents "agents,claude,cursor" \
   --strict
 
-# Step 6: Rollback and clean up injected rules (eject, supports --dry-run)
+# Step 6: Context audit (audit, read-only)
+# Checks relative links and @imports resolve within root, boundary markers are intact, injected blocks match constitution, and context budgets hold
+# Optional: --agents "<subset>", --max-entry-lines 120, --max-tokens 4000, --max-rule-len 200, --strict
+python scripts/scaffold_rules.py audit \
+  --dir /path/to/project
+
+# Step 7: Rollback and clean up injected rules (eject, supports --dry-run and --agents current / --agents auto)
 # Strips lifecycle marker blocks safely; removes pure generated files and cleans empty parent directories.
 python scripts/scaffold_rules.py eject \
   --dir /path/to/project \
@@ -297,9 +309,9 @@ Scripted callers must branch on the exit code rather than matching output text.
 
 | Code | Meaning |
 |---|---|
-| `0` | Success (including `detect` finding no traces by default) |
-| `1` | Rule-level failure: validation errors, no principles extracted under `--strict`, an unrecognised `--agents` key, or `detect --fail-if-empty` finding no tool traces |
-| `2` | I/O failure (unreadable or unwritable constitution, missing asset template, non-UTF-8 target file), a `--constitution-path` escaping the project root, or a missing required `--agents` |
+| `0` | Success (including `detect` and `inventory` when no traces exist) |
+| `1` | Rule-level failure: validation errors, `audit` failures (broken links, drift, marker corruption, empty `--agents`, or `--strict` alerts for context budgets / missing targets / zero principles), `inject --strict` errors (no principles extracted or `--mode pointer` missing a managed `AGENTS.md`), an unrecognised `--agents` key, or `detect --fail-if-empty` finding no tool traces (or no active agent under `--active-only`) |
+| `2` | I/O or argument failure: missing or non-directory `--dir`, unreadable or unwritable constitution/target file (directory collision or non-UTF-8 encoding), missing asset template, `--constitution-path` or symlink escaping the project root, missing required `--agents`, or negative integer flags |
 
 All generated files are written as **UTF-8 without BOM, LF line endings**, so the same
 input produces byte-identical output on Windows and Linux.
@@ -307,7 +319,7 @@ input produces byte-identical output on Windows and Linux.
 #### Terminal Execution Sample Output
 
 ```bash
-$ python scripts/scaffold_rules.py init --dir ./md2pdf --name "md2pdf" --purpose "Lightweight conversion CLI"
+$ python scripts/scaffold_rules.py init --dir ./md2pdf --lang en --name "md2pdf" --purpose "Lightweight conversion CLI"
 [CREATED] Constitution initialized at: ./md2pdf/.specify/memory/constitution.md
 [CREATED] Template copied to: ./md2pdf/templates/plan-template.md
 [CREATED] Template copied to: ./md2pdf/templates/spec-template.md
@@ -315,14 +327,24 @@ $ python scripts/scaffold_rules.py init --dir ./md2pdf --name "md2pdf" --purpose
 [CREATED] Baseline AGENTS.md created at: ./md2pdf/AGENTS.md
 [SUCCESS] Project rule scaffolding complete.
 
-$ python scripts/scaffold_rules.py inject --dir ./md2pdf --agents "agents,claude,cursor"
-[INJECTED] Updated agent context: ./md2pdf/AGENTS.md
-[INJECTED] Updated agent context: ./md2pdf/CLAUDE.md
-[INJECTED] Updated agent context: ./md2pdf/.cursor/rules/project-rules.mdc
-[SUCCESS] Successfully injected rules into 3 agent file(s).
-
 $ python scripts/scaffold_rules.py validate --dir ./md2pdf
 [PASS] Constitution './md2pdf/.specify/memory/constitution.md' meets all governance criteria.
+
+$ python scripts/scaffold_rules.py inject --dir ./md2pdf --agents "agents,claude,cursor" --strict --dry-run
+[DRY-RUN] would update ./md2pdf/AGENTS.md (780 -> 1790 bytes, +1010)
+[DRY-RUN] would create ./md2pdf/CLAUDE.md (0 -> 940 bytes, +940)
+[DRY-RUN] would create ./md2pdf/.cursor/rules/project-rules.mdc (0 -> 971 bytes, +971)
+[SUCCESS] Preview complete: 3 agent file(s) would be affected.
+[DRY-RUN] Nothing was written. Re-run without --dry-run to apply.
+
+$ python scripts/scaffold_rules.py inject --dir ./md2pdf --agents "agents,claude,cursor" --strict
+[UPDATED] agent context: ./md2pdf/AGENTS.md
+[CREATED] agent context: ./md2pdf/CLAUDE.md
+[CREATED] agent context: ./md2pdf/.cursor/rules/project-rules.mdc
+[SUCCESS] Successfully injected rules into 3 agent file(s).
+
+$ python scripts/scaffold_rules.py audit --dir ./md2pdf
+[PASS] Audited 3 agent context file(s): links valid, 3 managed rules block(s) in sync.
 ```
 
 ---
@@ -332,8 +354,8 @@ $ python scripts/scaffold_rules.py validate --dir ./md2pdf
 ```text
 project-architect/
 ├── SKILL.md                          # Skill metadata and core workflow
-├── README.md                         # English documentation
-├── README.zh-CN.md                   # Chinese documentation
+├── README.md                         # Chinese documentation
+├── README.en.md                      # English documentation
 ├── LICENSE                           # MIT License
 ├── CONTRIBUTING.md                   # Collaboration and contributing guidelines
 ├── pyproject.toml                    # Project metadata and pytest parameters (not a pip package)
@@ -342,16 +364,20 @@ project-architect/
 ├── scripts/
 │   └── scaffold_rules.py             # Scaffolding and marker injection engine
 ├── references/
+│   ├── agent-rules-mapping.md        # AI context file mapping details
+│   ├── brownfield-adoption-guide.md  # Brownfield inventory, classification, and convergence guide
 │   ├── constitution-guide.md         # Ground rules authoring guide
-│   ├── tech-stack-decision-matrix.md # Quantified tech stack selection matrix
-│   └── agent-rules-mapping.md        # AI context file mapping details
+│   └── tech-stack-decision-matrix.md # Quantified tech stack selection matrix
 ├── assets/templates/
+│   ├── agents-template.en.md         # English L0 router entry AGENTS.md template
+│   ├── agents-template.md            # L0 router entry AGENTS.md template
+│   ├── constitution-template.en.md   # English baseline ground rules template
 │   ├── constitution-template.md      # Baseline ground rules template
 │   ├── plan-template.md              # Plan template with evidence checks
 │   ├── spec-template.md              # Specification template
 │   └── tasks-template.md             # Task breakdown with test gates
 ├── tests/
-│   └── test_scaffold_rules.py        # Automated test suite (init/inject/validate)
+│   └── test_scaffold_rules.py        # Automated test suite (init/detect/inventory/inject/audit/eject/validate)
 └── examples/minimal-cli/             # Complete sample project demonstration
 ```
 
@@ -385,8 +411,14 @@ Issues and Merge Requests are welcome. Before contributing, please review the de
 
 | Version | Release Date | Description |
 |---|---|---|
-| **v1.2.1** | 2026-10-14 | Adds automatic recognition of active agent tools from runtime environment (`CLAUDE_CODE`, `CURSOR_AGENT`, `ANTIGRAVITY_AGENT`, `GEMINI_CLI`, `WINDSURF_AGENT`, `TRAE_AGENT`, etc.); adds `--active-only` flag to `detect`; natively supports `--agents auto` (resolves active agent + on-disk traces) and `--agents current` in `inject` and `eject`. |
+| **v1.2.1** | 2026-10-15 | Adds automatic recognition of active agent tools from runtime environment (`CLAUDE_CODE`, `CURSOR_AGENT`, `ANTIGRAVITY_AGENT`, `GEMINI_CLI`, `WINDSURF_AGENT`, `TRAE_AGENT`, etc.); adds `--active-only` flag to `detect`; natively supports `--agents auto` (resolves active agent + on-disk traces) and `--agents current` in `inject` and `eject`. |
 | **v1.2.0** | 2026-09-18 | Adds reverse rollback and cleanup subcommand `eject` (with marker stripping, pure generated file removal, and `--dry-run`); expands agent ecosystem with native Cline (`.clinerules`) and Continue (`.continue/prompts/project-rules.md`) support; adjusts `detect` default exit code to 0 on empty project (adds `--fail-if-empty` for strict CI); validates Chinese normative assertions (必须/严禁/不得/禁止) and rationale terms; adds `--max-rule-len` (default 200, 0 disables). Test suite: 61 → 68 cases. |
 | **v1.1.0** | 2026-09-18 | Adds a read-only `detect` subcommand and a `--dry-run` preview for injection. `inject` now requires an explicit `--agents` list instead of defaulting to a broad set, so rule files are never written for tools a project does not use. Fixes platform-dependent output (UTF-8/LF, byte-identical on Windows and Linux), blocks `--constitution-path` from escaping the project root, and parses constitutions written as level-2 sections. `pip install` is no longer declared as a supported channel. Test suite: 13 → 61 cases. |
 | **v1.0.1** | 2026-09-15 | Refined wording in core descriptions and templates to eliminate AI buzzwords, streamlined rule injection prompts, and updated verification checklists. |
 | **v1.0.0** | 2026-09-15 | Baseline release. Features five-stage architectural workflow, ground rules scaffolding, multi-agent marker injection, automated test suite, open-source documentation, and working CLI example. |
+
+---
+
+## License
+
+Released under the [MIT License](./LICENSE).

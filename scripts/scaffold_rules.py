@@ -6,20 +6,27 @@ managing the project constitution, and injecting rules into multi-agent context 
 
 Exit codes:
     0  Success.
-    1  Rule-level failure: validation errors, no principles extracted under
-       --strict, an agent key / target that could not be honoured, or `detect`
-       finding no tool signature at all.
-    2  I/O failure: unreadable or unwritable file, missing asset template, a
-       file that is not valid UTF-8, or a --constitution-path that escapes the
-       project root.
+    1  Rule-level failure: validation errors, missing constitution file, audit
+       failures (broken links, marker corruption, sync drift, invalid --agents,
+       or --strict warnings), no principles extracted under --strict (or missing
+       unmanaged AGENTS.md under --mode pointer --strict), an unknown agent key,
+       or `detect --fail-if-empty` finding no tool signature (or no active agent
+       under `--active-only`).
+    2  I/O or usage failure: missing/non-directory `--dir`, unreadable or
+       unwritable file/directory, directory-where-file-expected collision,
+       missing asset template, symlink loop or path escaping the project root,
+       non-UTF-8 file, or invalid CLI flags / missing required `--agents`.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
+import json
 import os
 import re
 import sys
+import urllib.parse
 from pathlib import Path
 
 DEFAULT_START_MARKER = "<!-- RULES START -->"
@@ -33,6 +40,43 @@ class RuleIOError(Exception):
 def normalise_newlines(text: str) -> str:
     """Collapse CRLF and lone CR into LF so output is platform-independent."""
     return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _safe_resolve(path: Path) -> Path:
+    """Resolve a path, converting OSError / symlink-loop RuntimeError to RuleIOError."""
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise RuleIOError(f"Cannot resolve path {path}: {exc}") from exc
+
+
+def _safe_mkdir(path: Path) -> None:
+    """Create directory tree, converting OSError to RuleIOError."""
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise RuleIOError(f"Cannot create directory {path}: {exc}") from exc
+
+
+def _safe_unlink(path: Path) -> None:
+    """Unlink a file, converting OSError to RuleIOError."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        raise RuleIOError(f"Cannot delete {path}: {exc}") from exc
+
+
+def _is_symlink_or_junction(path: Path) -> bool:
+    """Return True if path is a symlink or Windows NTFS junction."""
+    if path.is_symlink():
+        return True
+    is_junction = getattr(os.path, "isjunction", None)
+    if is_junction is not None:
+        try:
+            return bool(is_junction(path))
+        except OSError:
+            return False
+    return False
 
 
 def read_text(source: Path | str) -> str:
@@ -92,8 +136,8 @@ def resolve_within(root: Path, relative: str, flag: str) -> Path:
     The reference documentation promises that targets stay inside the project
     root; pathlib does not enforce that on its own. Joining with `/` silently
     replaces the base when given an absolute path, and '..' climbs out
-    unchallenged, both of which let a caller pull outside content into an
-    injected rule summary.
+    unchallenged, both of which let a caller pull outside content or symlinks
+    into/out of the project root.
     """
     candidate = Path(relative)
 
@@ -110,7 +154,19 @@ def resolve_within(root: Path, relative: str, flag: str) -> Path:
             f"but '{relative}' climbs out of it."
         )
 
-    resolved = (root / Path(*parts)).resolve()
+    joined = root.joinpath(*parts) if parts else root
+    curr = root
+    has_symlink = False
+    for part in parts:
+        curr = curr / part
+        if _is_symlink_or_junction(curr):
+            has_symlink = True
+            break
+
+    if not has_symlink:
+        return joined
+
+    resolved = _safe_resolve(joined)
     try:
         resolved.relative_to(root)
     except ValueError:
@@ -148,25 +204,41 @@ AGENT_SIGNATURES: dict[str, tuple[str, ...]] = {
     "continue": (".continue",),
 }
 
+FILE_ONLY_SIGNATURES: frozenset[str] = frozenset({
+    "AGENTS.md",
+    "CLAUDE.md",
+    "GEMINI.md",
+    ".clinerules",
+    ".github/copilot-instructions.md",
+    ".cursor/rules/project-rules.mdc",
+    ".cursorrules",
+})
+
 # Environment variable indicators for active runtime agents.
 # Maps each agent key to environment variable names that indicate the agent
 # is currently executing the process or session.
 ACTIVE_AGENT_INDICATORS: dict[str, tuple[str, ...]] = {
+    "agents": (
+        "ANTIGRAVITY_AGENT",
+        "ANTIGRAVITY_APP_DATA_DIR",
+        "ANTIGRAVITY_PROJECT_ID",
+    ),
     "claude": (
         "CLAUDE_CODE",
+        "CLAUDECODE",
         "CLAUDE_PROJECT_DIR",
         "CLAUDE_SHELL",
         "CLAUDE_ENTRYPOINT",
+        "CLAUDE_CODE_ENTRYPOINT",
     ),
     "cursor": (
         "CURSOR_AGENT",
         "CURSOR_TRACE_ID",
         "CURSOR_VERSION",
+        "CURSOR_CLI",
+        "CURSOR_SESSION_ID",
     ),
     "gemini": (
-        "ANTIGRAVITY_AGENT",
-        "ANTIGRAVITY_APP_DATA_DIR",
-        "ANTIGRAVITY_PROJECT_ID",
         "GEMINI_CLI",
         "GEMINI_PROJECT_DIR",
         "GEMINI_SYSTEM_MD",
@@ -174,41 +246,58 @@ ACTIVE_AGENT_INDICATORS: dict[str, tuple[str, ...]] = {
     "windsurf": (
         "WINDSURF_AGENT",
         "WINDSURF_VERSION",
-        "CODEIUM_API_KEY",
+        "WINDSURF_SESSION_ID",
     ),
     "trae": (
         "TRAE_AGENT",
         "TRAE_VERSION",
+        "TRAE_SESSION_ID",
     ),
     "cline": (
         "CLINE_AGENT",
-        "CLINE_DIR",
-        "CLINE_API_KEY",
         "ROO_CODE_AGENT",
-        "ROO_CODE_DIR",
     ),
     "continue": (
-        "CONTINUE_GLOBAL_DIR",
-        "CONTINUE_DEVELOPMENT",
         "CONTINUE_AGENT",
+        "CONTINUE_DEVELOPMENT",
     ),
     "copilot": (
         "GITHUB_COPILOT",
-        "GITHUB_COPILOT_API_KEY",
         "COPILOT_AGENT",
         "GH_COPILOT",
     ),
 }
 
+ACTIVE_AGENT_PROCESS_PATTERNS: dict[str, re.Pattern[str]] = {
+    "agents": re.compile(r"^antigravity(?:$|[-_.\s])"),
+    "claude": re.compile(r"^claude(?:$|[-_.\s])"),
+    "cursor": re.compile(r"^cursor(?:$|[-_.\s])"),
+    "gemini": re.compile(r"^gemini(?:$|[-_.\s])"),
+    "windsurf": re.compile(r"^windsurf(?:$|[-_.\s])"),
+    "trae": re.compile(r"^trae(?:$|[-_.\s])"),
+    "cline": re.compile(r"^cline(?:$|[-_.\s])"),
+    "copilot": re.compile(r"^copilot(?:$|[-_.\s])"),
+}
 
-def _detect_ancestor_process_names() -> list[str]:
+
+def _env_is_truthy(env: Mapping[str, str], var: str) -> bool:
+    """Return True if an environment variable is set to an active non-falsey value."""
+    val = env.get(var, "").strip()
+    if not val:
+        return False
+    return val.lower() not in ("0", "false", "no", "off", "none")
+
+
+def _detect_ancestor_process_names(max_depth: int = 8) -> list[str]:
     """Retrieve ancestor process names using standard /proc where available."""
     names: list[str] = []
     proc_dir = Path("/proc")
     if proc_dir.is_dir():
         try:
-            curr_pid = os.getpid()
-            for _ in range(5):
+            curr_pid = os.getppid()
+            for _ in range(max_depth):
+                if curr_pid <= 1:
+                    break
                 status_file = proc_dir / str(curr_pid) / "status"
                 if not status_file.is_file():
                     break
@@ -233,15 +322,30 @@ def _detect_ancestor_process_names() -> list[str]:
     return names
 
 
-def detect_active_agents(env: dict[str, str] | None = None) -> list[tuple[str, str]]:
+def detect_active_agents(
+    env: Mapping[str, str] | None = None,
+    *,
+    inspect_processes: bool | None = None,
+    proc_names: list[str] | None = None,
+) -> list[tuple[str, str]]:
     """Detect AI agent tools currently active in the execution runtime.
 
     Returns a list of (agent_key, reason) tuples.
-    Checks explicit environment overrides first, then dedicated environment
-    variables, terminal emulator markers, and ancestor processes.
+    Checks explicit environment overrides first (short-circuiting), then
+    dedicated runtime environment variables, terminal/IDE markers, and
+    ancestor processes.
     """
-    if env is None:
-        env = os.environ  # type: ignore[assignment]
+    use_live_env = env is None
+    env_map: Mapping[str, str] = os.environ if use_live_env else env
+    should_inspect_procs = use_live_env if inspect_processes is None else inspect_processes
+
+    # 1. Explicit override environment variables (must short-circuit)
+    for var in ("ACTIVE_AGENT", "CURRENT_AGENT", "AGENT_TOOL"):
+        val = env_map.get(var, "").strip().lower()
+        if val == "none":
+            return []
+        if val in AGENT_TARGET_MAP:
+            return [(val, f"explicit override via env '{var}'")]
 
     results: list[tuple[str, str]] = []
     seen: set[str] = set()
@@ -251,49 +355,55 @@ def detect_active_agents(env: dict[str, str] | None = None) -> list[tuple[str, s
             seen.add(agent)
             results.append((agent, reason))
 
-    # 1. Explicit override environment variables
-    for var in ("ACTIVE_AGENT", "CURRENT_AGENT", "AGENT_TOOL"):
-        val = env.get(var, "").strip().lower()
-        if val in AGENT_TARGET_MAP:
-            _add(val, f"explicit override via env '{var}'")
-
-    # 2. Dedicated environment variables
+    # 2. Dedicated runtime environment variables
     for agent, vars_list in ACTIVE_AGENT_INDICATORS.items():
         for var in vars_list:
-            if env.get(var):
+            if _env_is_truthy(env_map, var):
                 _add(agent, f"environment variable '{var}'")
                 break
 
     # 3. Terminal emulator and IDE markers
-    term_emu = env.get("TERMINAL_EMULATOR", "").strip().lower()
-    if term_emu == "cursor":
-        _add("cursor", "terminal emulator 'Cursor'")
+    for var in ("TERMINAL_EMULATOR", "TERM_PROGRAM"):
+        raw_val = env_map.get(var, "").strip()
+        lowered = raw_val.lower()
+        if lowered in ("cursor", "windsurf", "trae"):
+            _add(lowered, f"terminal emulator '{raw_val}'")
 
-    vscode_askpass = env.get("VSCODE_GIT_ASKPASS_EXTRA_ARGS", "").lower()
-    if "cursor" in vscode_askpass:
-        _add("cursor", "VS Code askpass argument containing 'cursor'")
-
-    # Prefix checks for IDE-specific vars (e.g. CURSOR_*, WINDSURF_*, TRAE_*)
-    for key in env:
-        if key.startswith("CURSOR_"):
-            _add("cursor", f"environment variable '{key}'")
-        elif key.startswith("WINDSURF_"):
-            _add("windsurf", f"environment variable '{key}'")
-        elif key.startswith("TRAE_"):
-            _add("trae", f"environment variable '{key}'")
+    for var in ("VSCODE_GIT_ASKPASS_EXTRA_ARGS", "VSCODE_GIT_ASKPASS_MAIN"):
+        lowered = env_map.get(var, "").lower()
+        for ide in ("cursor", "windsurf", "trae"):
+            if re.search(rf"(?:^|[/\\\s-])\.?{ide}(?:[-.\s/\\]|$)", lowered):
+                _add(ide, f"IDE marker '{var}' containing '{ide}'")
 
     # 4. Ancestor process inspection (Linux /proc)
-    for proc_name in _detect_ancestor_process_names():
-        for agent in AGENT_TARGET_MAP:
-            if agent in proc_name or (agent == "gemini" and "antigravity" in proc_name):
+    candidate_procs = (
+        proc_names
+        if proc_names is not None
+        else (_detect_ancestor_process_names() if should_inspect_procs else [])
+    )
+    for raw_proc_name in candidate_procs:
+        proc_name = raw_proc_name.strip().lower()
+        if not proc_name:
+            continue
+        for agent, pattern in ACTIVE_AGENT_PROCESS_PATTERNS.items():
+            if pattern.match(proc_name):
                 _add(agent, f"ancestor process '{proc_name}'")
 
     return results
 
 
-def detect_active_agent(env: dict[str, str] | None = None) -> tuple[str | None, str]:
+def detect_active_agent(
+    env: Mapping[str, str] | None = None,
+    *,
+    inspect_processes: bool | None = None,
+    proc_names: list[str] | None = None,
+) -> tuple[str | None, str]:
     """Return the primary active agent (agent_key, reason) or (None, reason)."""
-    agents = detect_active_agents(env)
+    agents = detect_active_agents(
+        env,
+        inspect_processes=inspect_processes,
+        proc_names=proc_names,
+    )
     if agents:
         return agents[0]
     return (None, "no active agent environment detected")
@@ -358,35 +468,63 @@ def _plan_marker_section(
     block = f"{start_marker}\n{section_content.strip()}\n{end_marker}\n"
     action = "update"
 
+    def _skip_eol(text: str, idx: int) -> int:
+        if idx < len(text) and text[idx] == "\r":
+            idx += 1
+        if idx < len(text) and text[idx] == "\n":
+            idx += 1
+        return idx
+
     if file_path.exists():
         content = read_text(file_path)
 
+        starts = content.count(start_marker)
+        ends = content.count(end_marker)
         s = content.find(start_marker)
-        e = content.find(end_marker, s if s != -1 else 0)
+        e = content.find(end_marker)
 
-        # Case 1: Both markers present in correct sequence
-        if s != -1 and e != -1 and e > s:
-            end_pos = e + len(end_marker)
-            if end_pos < len(content) and content[end_pos] == "\r":
-                end_pos += 1
-            if end_pos < len(content) and content[end_pos] == "\n":
-                end_pos += 1
+        # Case 1: Exactly one pair of markers in correct sequence
+        if starts == 1 and ends == 1 and s != -1 and e > s:
+            end_pos = _skip_eol(content, e + len(end_marker))
             new_content = content[:s] + block + content[end_pos:]
-        # Case 2: Only start marker exists (corrupted/half-edited) -> replace from start marker to end
-        elif s != -1:
+        # Case 2: Single unclosed start marker -> replace from start marker to end
+        elif starts == 1 and ends == 0:
             new_content = content[:s] + block
-        # Case 3: Only end marker exists (corrupted/half-edited) -> replace up to end marker
-        elif e != -1:
-            end_pos = e + len(end_marker)
-            if end_pos < len(content) and content[end_pos] == "\r":
-                end_pos += 1
-            if end_pos < len(content) and content[end_pos] == "\n":
-                end_pos += 1
+        # Case 3: Single orphan end marker -> replace up to end marker
+        elif starts == 0 and ends == 1:
+            end_pos = _skip_eol(content, e + len(end_marker))
             new_content = block + content[end_pos:]
         # Case 4: Neither marker exists -> append to file
-        else:
+        elif starts == 0 and ends == 0:
             sep = "\n\n" if content and not content.endswith("\n\n") else ("\n" if content and not content.endswith("\n") else "")
             new_content = content + sep + block
+        # Case 5: Corrupted markers (reversed, duplicated, or trailing unclosed) -> normalize to single block
+        else:
+            parts: list[str] = []
+            inserted = False
+            pos = 0
+            while pos < len(content):
+                ns = content.find(start_marker, pos)
+                ne = content.find(end_marker, pos)
+                if ns == -1 and ne == -1:
+                    parts.append(content[pos:])
+                    break
+                if ne != -1 and (ns == -1 or ne < ns):
+                    parts.append(content[pos:ne])
+                    pos = _skip_eol(content, ne + len(end_marker))
+                    continue
+                parts.append(content[pos:ns])
+                if not inserted:
+                    parts.append(block)
+                    inserted = True
+                end_after = content.find(end_marker, ns + len(start_marker))
+                if end_after == -1:
+                    break
+                pos = _skip_eol(content, end_after + len(end_marker))
+            if not inserted:
+                new_content = block + "".join(parts)
+            else:
+                new_content = "".join(parts)
     else:
         new_content = block
         action = "create"
@@ -423,7 +561,8 @@ def _plan_eject_marker_section(
     Returns:
         action: "delete" (if only generated rules/frontmatter remain),
                 "update" (if user custom content remains outside markers),
-                "skip" (if file does not exist or markers not found)
+                "skip" (if file does not exist or markers not found),
+                "corrupted" (if markers are unpaired, reversed, or duplicated)
         new_content: cleaned file content
         should_delete: boolean indicating whether file should be unlinked
     """
@@ -431,11 +570,17 @@ def _plan_eject_marker_section(
         return "skip", "", False
 
     content = read_text(file_path)
-    s = content.find(start_marker)
-    e = content.find(end_marker, s if s != -1 else 0)
+    starts = content.count(start_marker)
+    ends = content.count(end_marker)
 
-    if s == -1 or e == -1 or e <= s:
+    if starts == 0 and ends == 0:
         return "skip", content, False
+
+    s = content.find(start_marker)
+    e = content.find(end_marker)
+
+    if starts != 1 or ends != 1 or e <= s:
+        return "corrupted", content, False
 
     end_pos = e + len(end_marker)
     if end_pos < len(content) and content[end_pos] == "\r":
@@ -496,36 +641,43 @@ def _load_asset_template(template_name: str) -> str:
 
 def cmd_init(args: argparse.Namespace) -> int:
     """Initialize project constitution and specification templates."""
-    target_dir = Path(args.dir).resolve()
+    target_dir = _safe_resolve(Path(args.dir))
     # A typo in --dir would otherwise scaffold into a brand new directory tree
     # without saying anything. Creating the target is legitimate; doing it
     # silently is not, so the action is always reported.
     created_root = not target_dir.is_dir()
-    target_dir.mkdir(parents=True, exist_ok=True)
+    _safe_mkdir(target_dir)
     if created_root:
         print(f"[NOTICE] Target directory did not exist; created: {target_dir}")
 
+    lang = getattr(args, "lang", "zh") or "zh"
     project_name = args.name or target_dir.name
-    purpose = args.purpose or "工程化软件项目"
+    default_purpose = "Engineered software project" if lang == "en" else "工程化软件项目"
+    purpose = args.purpose or default_purpose
 
-    mem_dir = target_dir / ".specify" / "memory"
-    mem_dir.mkdir(parents=True, exist_ok=True)
-    constitution_file = mem_dir / "constitution.md"
+    mem_dir = resolve_within(target_dir, ".specify/memory", "--dir")
+    _safe_mkdir(mem_dir)
+    constitution_file = resolve_within(target_dir, ".specify/memory/constitution.md", "--dir")
+    if constitution_file.is_dir():
+        raise RuleIOError(f"Cannot write {constitution_file}: it is a directory, not a file.")
 
+    const_tmpl_name = "constitution-template.en.md" if lang == "en" else "constitution-template.md"
     if constitution_file.exists() and not args.force:
         print(f"[SKIP] Constitution file already exists: {constitution_file}")
     else:
-        template = _load_asset_template("constitution-template.md")
+        template = _load_asset_template(const_tmpl_name)
         rendered = template.replace("[PROJECT_NAME]", project_name)
         rendered = rendered.replace("[PROJECT_PURPOSE_SUMMARY]", purpose)
         write_text(constitution_file, rendered)
         print(f"[CREATED] Constitution initialized at: {constitution_file}")
 
-    templates_dir = target_dir / "templates"
-    templates_dir.mkdir(parents=True, exist_ok=True)
+    templates_dir = resolve_within(target_dir, "templates", "--dir")
+    _safe_mkdir(templates_dir)
 
     for tmpl in ["plan-template.md", "spec-template.md", "tasks-template.md"]:
-        out_path = templates_dir / tmpl
+        out_path = resolve_within(target_dir, f"templates/{tmpl}", "--dir")
+        if out_path.is_dir():
+            raise RuleIOError(f"Cannot write {out_path}: it is a directory, not a file.")
         if out_path.exists() and not args.force:
             print(f"[SKIP] Template already exists: {out_path}")
         else:
@@ -533,15 +685,19 @@ def cmd_init(args: argparse.Namespace) -> int:
             write_text(out_path, content)
             print(f"[CREATED] Template copied to: {out_path}")
 
-    # Ensure baseline AGENTS.md exists
-    agents_file = target_dir / "AGENTS.md"
+    # Ensure baseline AGENTS.md exists (L0 router entry; never overwrites user edits)
+    agents_file = resolve_within(target_dir, "AGENTS.md", "--dir")
+    if agents_file.is_dir():
+        raise RuleIOError(f"Cannot write {agents_file}: it is a directory, not a file.")
+    agents_tmpl_name = "agents-template.en.md" if lang == "en" else "agents-template.md"
     if not agents_file.exists():
-        baseline_agents = (
-            f"# {project_name} - Agent Governance\n\n"
-            "> 项目核心工程规范与底线规则定义于 [.specify/memory/constitution.md](./.specify/memory/constitution.md)。\n"
-        )
+        agents_tmpl = _load_asset_template(agents_tmpl_name)
+        baseline_agents = agents_tmpl.replace("[PROJECT_NAME]", project_name)
+        baseline_agents = baseline_agents.replace("[PROJECT_PURPOSE_SUMMARY]", purpose)
         write_text(agents_file, baseline_agents)
         print(f"[CREATED] Baseline AGENTS.md created at: {agents_file}")
+    else:
+        print(f"[SKIP] Baseline AGENTS.md already exists: {agents_file}")
 
     print("\n[SUCCESS] Project rule scaffolding complete.")
     return 0
@@ -556,12 +712,17 @@ METADATA_SECTION_PATTERN = re.compile(
     re.IGNORECASE,
 )
 RATIONALE_LINE_PATTERN = re.compile(
-    r"^[*_~`#\s]*(?:rationale|说明|原因|背景)\b",
+    r"^[*_~`#\s]*(?:rationale\b|架构理由|选型理由|设计理由|设计说明|说明|原因|背景)",
     re.IGNORECASE,
 )
 
 
-def extract_principles(content: str, max_rule_len: int = 200) -> list[tuple[str, list[str]]]:
+def extract_principles(
+    content: str,
+    max_rule_len: int = 200,
+    *,
+    warn_on_truncate: bool = True,
+) -> list[tuple[str, list[str]]]:
     """Extract principles and their normative rules from markdown constitution content.
 
     Resiliently handles:
@@ -636,27 +797,35 @@ def extract_principles(content: str, max_rule_len: int = 200) -> list[tuple[str,
                 if RATIONALE_LINE_PATTERN.match(rule_text):
                     continue
                 if max_rule_len > 0 and len(rule_text) > max_rule_len:
-                    truncated_at = current_title or "untitled"
-                    print(
-                        f"[WARN] A rule under '{truncated_at}' exceeds {max_rule_len} characters and "
-                        "was truncated. Keep summary rules short; leave the detail in "
-                        "the constitution itself.",
-                        file=sys.stderr,
-                    )
-                    rule_text = rule_text[: max_rule_len - 3] + "..."
+                    if warn_on_truncate:
+                        truncated_at = current_title or "untitled"
+                        print(
+                            f"[WARN] A rule under '{truncated_at}' exceeds {max_rule_len} characters and "
+                            "was truncated. Keep summary rules short; leave the detail in "
+                            "the constitution itself.",
+                            file=sys.stderr,
+                        )
+                    rule_text = rule_text[:max_rule_len] if max_rule_len <= 3 else rule_text[: max_rule_len - 3] + "..."
                 current_rules.append(rule_text)
 
     if current_title:
         principles_data.append((current_title, current_rules))
 
     if not principles_data:
-        principles_data = _extract_principles_loose(lines, max_rule_len=max_rule_len)
+        principles_data = _extract_principles_loose(
+            lines, max_rule_len=max_rule_len, warn_on_truncate=warn_on_truncate
+        )
 
     return principles_data
 
 
 
-def _extract_principles_loose(lines: list[str], max_rule_len: int = 200) -> list[tuple[str, list[str]]]:
+def _extract_principles_loose(
+    lines: list[str],
+    max_rule_len: int = 200,
+    *,
+    warn_on_truncate: bool = True,
+) -> list[tuple[str, list[str]]]:
     """Fallback pass for two authoring styles the strict parser cannot see.
 
     The strict parser requires '### <Title>' subsections. Real constitutions
@@ -700,14 +869,15 @@ def _extract_principles_loose(lines: list[str], max_rule_len: int = 200) -> list
             if bullet_match and not RATIONALE_LINE_PATTERN.match(bullet_match.group(1)):
                 rule_text = bullet_match.group(1).strip()
                 if max_rule_len > 0 and len(rule_text) > max_rule_len:
-                    truncated_at = current_title or "untitled"
-                    print(
-                        f"[WARN] A rule under '{truncated_at}' exceeds {max_rule_len} characters and "
-                        "was truncated. Keep summary rules short; leave the detail in "
-                        "the constitution itself.",
-                        file=sys.stderr,
-                    )
-                    rule_text = rule_text[: max_rule_len - 3] + "..."
+                    if warn_on_truncate:
+                        truncated_at = current_title or "untitled"
+                        print(
+                            f"[WARN] A rule under '{truncated_at}' exceeds {max_rule_len} characters and "
+                            "was truncated. Keep summary rules short; leave the detail in "
+                            "the constitution itself.",
+                            file=sys.stderr,
+                        )
+                    rule_text = rule_text[:max_rule_len] if max_rule_len <= 3 else rule_text[: max_rule_len - 3] + "..."
                 current_rules.append(rule_text)
 
     if current_title is not None and current_rules:
@@ -727,7 +897,11 @@ def detect_agent_signatures(target_dir: Path) -> dict[str, list[str]]:
     """
     detected: dict[str, list[str]] = {}
     for agent, signatures in AGENT_SIGNATURES.items():
-        hits = [sig for sig in signatures if (target_dir / sig).exists()]
+        hits = [
+            sig
+            for sig in signatures
+            if ((target_dir / sig).is_file() if sig in FILE_ONLY_SIGNATURES else (target_dir / sig).exists())
+        ]
         if hits:
             detected[agent] = hits
     return detected
@@ -735,26 +909,30 @@ def detect_agent_signatures(target_dir: Path) -> dict[str, list[str]]:
 
 def cmd_detect(args: argparse.Namespace) -> int:
     """Report which AI tools a project shows evidence of using. Writes nothing."""
-    target_dir = Path(args.dir).resolve()
+    target_dir = _safe_resolve(Path(args.dir))
     if not target_dir.is_dir():
         print(f"[ERROR] Target directory does not exist: {target_dir}", file=sys.stderr)
         return 2
 
-    active_agent, active_reason = detect_active_agent()
+    active_agents = detect_active_agents()
+    active_keys = [agent for agent, _ in active_agents]
+    primary_agent = active_agents[0][0] if active_agents else None
 
     if getattr(args, "active_only", False):
-        if active_agent:
-            print(active_agent)
+        if primary_agent:
+            print(primary_agent)
             return 0
         print("none")
         return 1 if getattr(args, "fail_if_empty", False) else 0
 
     detected = detect_agent_signatures(target_dir)
 
-    if active_agent:
-        print(f"Active runtime agent : {active_agent} ({active_reason})")
+    if active_agents:
+        print(f"Active runtime agent : {active_agents[0][0]} ({active_agents[0][1]})")
+        for extra_agent, extra_reason in active_agents[1:]:
+            print(f"Additional runtime   : {extra_agent} ({extra_reason})")
     else:
-        print(f"Active runtime agent : none ({active_reason})")
+        print("Active runtime agent : none (no active agent environment detected)")
     print(f"Scanning {target_dir} for AI tool signatures\n")
     for agent in AGENT_TARGET_MAP:
         hits = detected.get(agent)
@@ -767,10 +945,11 @@ def cmd_detect(args: argparse.Namespace) -> int:
         # Not a failure of the tool: a brand-new project legitimately has no
         # traces. Calling it [FAIL] told people something was broken when the
         # only correct action is to go and ask.
-        if active_agent:
+        if active_keys:
             print(
-                f"\n[NOTICE] No supported AI tool signature found on disk, but active agent '{active_agent}' was detected.\n"
-                "         Nothing here to base a decision on - ask the user which tools "
+                f"\n[NOTICE] No supported AI tool signature found on disk, though active runtime "
+                f"agent(s) detected: {', '.join(active_keys)}.\n"
+                "         Evidence only, not consent - ask the user which tools "
                 "they use, and do NOT inject into everything.",
                 file=sys.stderr,
             )
@@ -784,7 +963,7 @@ def cmd_detect(args: argparse.Namespace) -> int:
             )
         if getattr(args, "fail_if_empty", False):
             return 1
-        suggested_keys = ["agents", active_agent] if active_agent else []
+        suggested_keys = list(dict.fromkeys(["agents"] + active_keys)) if active_keys else []
     else:
         print(
             f"\n[SUCCESS] Found traces of {len(detected)} tool(s): {', '.join(detected)}"
@@ -793,7 +972,7 @@ def cmd_detect(args: argparse.Namespace) -> int:
             "Evidence only, not consent: confirm with the user which of these they actually\n"
             "use before injecting, and never add a tool they did not mention."
         )
-        suggested_keys = list(dict.fromkeys(list(detected.keys()) + ([active_agent] if active_agent else [])))
+        suggested_keys = list(dict.fromkeys(list(detected.keys()) + active_keys))
 
     # Hand the next command over instead of making people reconstruct it from
     # the README. --agents still has to be edited down to the confirmed subset;
@@ -860,7 +1039,9 @@ def summary_language(principles_data: list[tuple[str, list[str]]], content: str)
 def resolve_target_agents(
     agents_arg: str,
     target_dir: Path,
-    env: dict[str, str] | None = None,
+    env: Mapping[str, str] | None = None,
+    *,
+    include_default_agents: bool = True,
 ) -> tuple[list[str], list[str]]:
     """Resolve comma-separated agent string, expanding 'auto' and 'current'.
 
@@ -873,44 +1054,80 @@ def resolve_target_agents(
     if has_auto or has_current:
         active_pairs = detect_active_agents(env=env)
         active_keys = [agent for agent, _ in active_pairs]
-        disk_keys = list(detect_agent_signatures(target_dir).keys())
+        disk_keys = list(detect_agent_signatures(target_dir).keys()) if has_auto else []
+        default_prefix = ["agents"] if include_default_agents else []
+
+        auto_targets = list(dict.fromkeys(default_prefix + active_keys + disk_keys))
+        current_targets = list(dict.fromkeys(default_prefix + active_keys))
+
+        if has_auto:
+            if not active_keys and not disk_keys:
+                if include_default_agents:
+                    print(
+                        "[WARN] No active runtime agent or on-disk tool signature detected; "
+                        "'--agents auto' falls back to 'agents' only.",
+                        file=sys.stderr,
+                    )
+                else:
+                    print(
+                        "[WARN] No active runtime agent or on-disk tool signature detected; "
+                        "'--agents auto' resolved to no targets.",
+                        file=sys.stderr,
+                    )
+            auto_display = ", ".join(auto_targets) if auto_targets else "(none)"
+            print(f"[AUTO-DETECT] Expanded '--agents auto' to: {auto_display}")
+
+        if has_current:
+            if not active_keys:
+                if include_default_agents:
+                    print(
+                        "[WARN] No active runtime agent detected; '--agents current' falls back to 'agents' only.",
+                        file=sys.stderr,
+                    )
+                else:
+                    print(
+                        "[WARN] No active runtime agent detected; '--agents current' resolved to no targets.",
+                        file=sys.stderr,
+                    )
+            current_display = ", ".join(current_targets) if current_targets else "(none)"
+            print(f"[AUTO-DETECT] Expanded '--agents current' to: {current_display}")
+
         expanded_keys: list[str] = []
         for key in raw_keys:
             if key == "auto":
-                expanded_keys.extend(["agents"] + active_keys + disk_keys)
+                expanded_keys.extend(auto_targets)
             elif key == "current":
-                expanded_keys.extend(["agents"] + active_keys)
+                expanded_keys.extend(current_targets)
             else:
                 expanded_keys.append(key)
         raw_keys = expanded_keys
-        resolved = list(dict.fromkeys(raw_keys))
-        mode = "auto" if has_auto else "current"
-        print(f"[AUTO-DETECT] Expanded '--agents {mode}' to: {', '.join(resolved)}")
 
     selected_agents = list(dict.fromkeys(raw_keys))
     unknown_agents = [a for a in selected_agents if a not in AGENT_TARGET_MAP]
     return selected_agents, unknown_agents
 
 
-def cmd_inject(args: argparse.Namespace) -> int:
-    """Inject constitution summary into specified agent context files."""
-    target_dir = Path(args.dir).resolve()
-    const_file = resolve_within(target_dir, args.constitution_path, "--constitution-path")
+def build_summary_content(
+    content: str,
+    constitution_path: str,
+    max_rule_len: int = 200,
+    *,
+    warn_on_truncate: bool = True,
+) -> tuple[str, list[tuple[str, list[str]]], str]:
+    """Render the automated governance summary block from constitution text.
 
-    if not const_file.exists():
-        print(f"[ERROR] Constitution file not found: {const_file}", file=sys.stderr)
-        return 1
-
-    content = read_text(const_file)
-    max_rule_len = getattr(args, "max_rule_len", 200)
-    principles_data = extract_principles(content, max_rule_len=max_rule_len)
-
-
-    labels = SUMMARY_LABELS[summary_language(principles_data, content)]
+    Returns (summary_content, principles_data, lang). Shared by inject and audit
+    so drift detection compares against the exact bytes inject produces.
+    """
+    principles_data = extract_principles(
+        content, max_rule_len=max_rule_len, warn_on_truncate=warn_on_truncate
+    )
+    lang = summary_language(principles_data, content)
+    labels = SUMMARY_LABELS[lang]
 
     summary_lines = [
         str(labels["heading"]),
-        f"{labels['source']} `{args.constitution_path}`",
+        f"{labels['source']} `{constitution_path}`",
         "",
         str(labels["invariants"]),
     ]
@@ -923,19 +1140,114 @@ def cmd_inject(args: argparse.Namespace) -> int:
             if not rules:
                 summary_lines.append(str(labels["empty_rule"]))
     else:
-        warn_msg = f"[WARN] No principles extracted from {const_file}. Ensure principles are defined under '## Core Principles' with '### <Title>' headers."
-        print(warn_msg, file=sys.stderr)
-        if getattr(args, "strict", False):
-            print(f"[FAIL] Injection aborted due to --strict flag: 0 principles extracted.", file=sys.stderr)
-            return 1
         summary_lines.append(str(labels["fallback"]))
 
     summary_lines.extend(["", str(labels["checkpoints"])])
     summary_lines.extend(str(item) for item in labels["checkpoint_items"])  # type: ignore[union-attr]
 
-    summary_content = "\n".join(summary_lines)
+    return "\n".join(summary_lines), principles_data, lang
+
+
+def _format_md_destination(dest: str) -> str:
+    """Wrap a markdown link destination in <...> if it contains spaces, parens, or angles."""
+    if any(ch.isspace() or ch in "()<>" for ch in dest):
+        safe = dest.replace("<", "%3C").replace(">", "%3E")
+        return f"<{safe}>"
+    return dest
+
+
+def build_pointer_content(
+    agent: str,
+    dest_file: Path,
+    target_dir: Path,
+    const_file: Path,
+    constitution_path: str,
+    lang: str,
+) -> str:
+    """Render a lightweight pointer block referencing AGENTS.md as L0 hub."""
+    if agent == "claude":
+        return "@AGENTS.md"
+    if agent == "gemini":
+        return "@./AGENTS.md"
+
+    rel_agents = _format_md_destination(
+        os.path.relpath(target_dir / AGENT_TARGET_MAP["agents"], dest_file.parent).replace("\\", "/")
+    )
+    rel_const = _format_md_destination(
+        os.path.relpath(const_file, dest_file.parent).replace("\\", "/")
+    )
+    if lang == "zh":
+        return (
+            "## 项目治理入口（指针模式）\n"
+            f"开始任何设计或编码前，MUST 先阅读根目录路由与规则入口：[AGENTS.md]({rel_agents})"
+            f"（规则事实源：[`{constitution_path}`]({rel_const})）。"
+        )
+    return (
+        "## Project Governance Entry (Pointer Mode)\n"
+        "Before planning or coding, you MUST read the root routing and governance entry: "
+        f"[AGENTS.md]({rel_agents}) (Rules Source of Truth: [`{constitution_path}`]({rel_const}))."
+    )
+
+
+def cmd_inject(args: argparse.Namespace) -> int:
+    """Inject constitution summary or L0 pointers into specified agent context files."""
+    target_dir = _safe_resolve(Path(args.dir))
+    if not target_dir.is_dir():
+        print(f"[ERROR] Target directory does not exist: {target_dir}", file=sys.stderr)
+        return 2
+
+    const_file = resolve_within(target_dir, args.constitution_path, "--constitution-path")
+
+    if not const_file.exists():
+        print(f"[ERROR] Constitution file not found: {const_file}", file=sys.stderr)
+        return 1
+
+    const_display = os.path.relpath(const_file, target_dir).replace("\\", "/")
+    content = read_text(const_file)
+    max_rule_len = getattr(args, "max_rule_len", 200)
+    mode = getattr(args, "mode", "inline")
+    strict = getattr(args, "strict", False)
+    summary_content, principles_data, lang = build_summary_content(
+        content, const_display, max_rule_len=max_rule_len
+    )
+
+    if not principles_data:
+        warn_msg = f"[WARN] No principles extracted from {const_file}. Ensure principles are defined under '## Core Principles' with '### <Title>' headers."
+        print(warn_msg, file=sys.stderr)
+        if strict:
+            print("[FAIL] Injection aborted due to --strict flag: 0 principles extracted.", file=sys.stderr)
+            return 1
 
     selected_agents, unknown_agents = resolve_target_agents(args.agents, target_dir)
+
+    if mode == "pointer" and "agents" not in selected_agents and any(
+        a in AGENT_TARGET_MAP and a != "agents" for a in selected_agents
+    ):
+        agents_file = resolve_within(target_dir, AGENT_TARGET_MAP["agents"], "--agents")
+        pointer_hub_issue: str | None = None
+        if not agents_file.is_file():
+            pointer_hub_issue = (
+                "Pointer mode writes links to AGENTS.md, which does not exist yet; "
+                "include 'agents' in --agents so pointer targets resolve."
+            )
+        else:
+            agents_state, _ = _extract_marker_block(read_text(agents_file))
+            if agents_state == "none":
+                pointer_hub_issue = (
+                    "Pointer mode writes links to AGENTS.md, which has no injected rules "
+                    "block yet; include 'agents' in --agents to sync the L0 summary."
+                )
+            elif agents_state == "corrupted":
+                pointer_hub_issue = (
+                    "Pointer mode writes links to AGENTS.md, which has corrupted boundary "
+                    "markers; include 'agents' in --agents to repair and sync the L0 summary."
+                )
+        if pointer_hub_issue:
+            if strict:
+                print(f"[FAIL] Injection aborted due to --strict flag: {pointer_hub_issue}", file=sys.stderr)
+                return 1
+            print(f"[WARN] {pointer_hub_issue}", file=sys.stderr)
+
     injected_count = 0
 
     for agent in selected_agents:
@@ -943,15 +1255,24 @@ def cmd_inject(args: argparse.Namespace) -> int:
             continue
 
         rel_path = AGENT_TARGET_MAP[agent]
-        dest_file = target_dir / rel_path
+        dest_file = resolve_within(target_dir, rel_path, "--agents")
+        if dest_file.is_dir():
+            raise RuleIOError(f"Cannot write {dest_file}: it is a directory, not a file.")
         is_mdc = rel_path.endswith(".mdc")
+        block_content = (
+            summary_content
+            if (mode == "inline" or agent == "agents")
+            else build_pointer_content(
+                agent, dest_file, target_dir, const_file, const_display, lang
+            )
+        )
 
         if getattr(args, "dry_run", False):
             action, planned = _plan_marker_section(
                 dest_file,
                 DEFAULT_START_MARKER,
                 DEFAULT_END_MARKER,
-                summary_content,
+                block_content,
                 is_mdc,
             )
             before = dest_file.stat().st_size if dest_file.is_file() else 0
@@ -965,7 +1286,7 @@ def cmd_inject(args: argparse.Namespace) -> int:
                 dest_file,
                 DEFAULT_START_MARKER,
                 DEFAULT_END_MARKER,
-                summary_content,
+                block_content,
                 is_mdc,
             )
             print(f"[{'CREATED' if action == 'create' else 'UPDATED'}] agent context: {dest_file}")
@@ -999,7 +1320,7 @@ def cmd_inject(args: argparse.Namespace) -> int:
         print(
             f"\n[SUCCESS] Preview complete: {injected_count} agent file(s) would be affected."
             "\n[DRY-RUN] Nothing was written. Re-run without --dry-run to apply.\n"
-            "          To roll back an applied change, delete the block between\n"
+            "          To roll back an applied change, run `eject` or delete the block between\n"
             f"          {DEFAULT_START_MARKER} and {DEFAULT_END_MARKER}."
         )
     else:
@@ -1009,7 +1330,11 @@ def cmd_inject(args: argparse.Namespace) -> int:
 
 def cmd_validate(args: argparse.Namespace) -> int:
     """Validate constitution file against governance standards."""
-    target_dir = Path(args.dir).resolve()
+    target_dir = _safe_resolve(Path(args.dir))
+    if not target_dir.is_dir():
+        print(f"[ERROR] Target directory does not exist: {target_dir}", file=sys.stderr)
+        return 2
+
     const_file = resolve_within(target_dir, args.constitution_path, "--constitution-path")
 
     if not const_file.exists():
@@ -1042,8 +1367,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
     # 3. Check Rationale
     has_rationale = (
         "Rationale" in text
-        or "*Rationale:*" in text
-        or bool(re.search(r"(?:架构理由|选型理由|设计理由|设计说明)\b", text))
+        or bool(re.search(r"(?:架构理由|选型理由|设计理由|设计说明)", text))
     )
     if not has_rationale:
         errors.append("Principles should include architectural 'Rationale' justifications.")
@@ -1072,12 +1396,14 @@ def cmd_validate(args: argparse.Namespace) -> int:
 
 def cmd_eject(args: argparse.Namespace) -> int:
     """Eject injected rules from agent context files."""
-    target_dir = Path(args.dir).resolve()
+    target_dir = _safe_resolve(Path(args.dir))
     if not target_dir.is_dir():
         print(f"[ERROR] Target directory does not exist: {target_dir}", file=sys.stderr)
         return 2
 
-    selected_agents, unknown_agents = resolve_target_agents(args.agents, target_dir)
+    selected_agents, unknown_agents = resolve_target_agents(
+        args.agents, target_dir, include_default_agents=False
+    )
 
     ejected_count = 0
     for agent in selected_agents:
@@ -1085,8 +1411,11 @@ def cmd_eject(args: argparse.Namespace) -> int:
             continue
 
         rel_path = AGENT_TARGET_MAP[agent]
-        dest_file = target_dir / rel_path
+        dest_file = resolve_within(target_dir, rel_path, "--agents")
         is_mdc = rel_path.endswith(".mdc")
+
+        if dest_file.is_dir():
+            raise RuleIOError(f"Cannot eject {dest_file}: it is a directory, not a file.")
 
         if not dest_file.exists():
             print(f"[SKIP] target file does not exist: {dest_file}")
@@ -1103,6 +1432,14 @@ def cmd_eject(args: argparse.Namespace) -> int:
             print(f"[SKIP] no rules markers found in: {dest_file}")
             continue
 
+        if action == "corrupted":
+            print(
+                f"[WARN] Skipped {dest_file}: unpaired or corrupted boundary markers "
+                f"({DEFAULT_START_MARKER} / {DEFAULT_END_MARKER}).",
+                file=sys.stderr,
+            )
+            continue
+
         if getattr(args, "dry_run", False):
             if should_delete:
                 print(f"[DRY-RUN] would delete {dest_file} (no user content remains)")
@@ -1115,13 +1452,15 @@ def cmd_eject(args: argparse.Namespace) -> int:
                 )
         else:
             if should_delete:
-                dest_file.unlink(missing_ok=True)
+                _safe_unlink(dest_file)
                 print(f"[DELETED] empty agent context: {dest_file}")
-                try:
-                    dest_file.parent.rmdir()
-                    dest_file.parent.parent.rmdir()
-                except OSError:
-                    pass
+                parent = dest_file.parent
+                while parent != target_dir and target_dir in parent.parents:
+                    try:
+                        parent.rmdir()
+                    except OSError:
+                        break
+                    parent = parent.parent
             else:
                 write_text(dest_file, cleaned_content)
                 print(f"[UPDATED] stripped rules from: {dest_file}")
@@ -1144,6 +1483,670 @@ def cmd_eject(args: argparse.Namespace) -> int:
     return 0
 
 
+_MD_LINK_RE = re.compile(
+    r'\[(?:[^\[\]\n]|\[[^\[\]\n]*\])*\]\([ \t]*'
+    r'(<[^<>\n]+>|(?:[^\s()<>]|\\.|(?:\((?:[^\s()<>]|\\.)*\)))+)'
+    r'(?:[ \t]+(?:"[^"\n]*"|\'[^\'\n]*\'|\([^)\n]*\)))?[ \t]*\)'
+)
+_AT_IMPORT_RE = re.compile(r"(?m)^[ \t]*@(\S+\.(?:md|mdc))[ \t]*$", re.IGNORECASE)
+_SOURCE_REF_RE = re.compile(
+    r"(?m)^[ \t]*(?:Rules Source of Truth:|规则事实源：)[ \t]*`([^`\n]+)`[ \t]*$"
+)
+
+
+def _strip_fenced_code_blocks(text: str) -> str:
+    """Drop fenced code block bodies so sample snippets are not audited as links."""
+    out: list[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    for line in text.splitlines():
+        m = re.match(r"^[ \t]*(`{3,}|~{3,})(.*)$", line)
+        if m:
+            marker, info = m.group(1), m.group(2)
+            if not in_fence:
+                if not (marker[0] == "`" and "`" in info):
+                    in_fence = True
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                    continue
+            elif marker[0] == fence_char and len(marker) >= fence_len and not info.strip():
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+                continue
+        if not in_fence:
+            out.append(line)
+    return "\n".join(out)
+
+
+def _strip_inline_code_spans(text: str) -> str:
+    """Remove inline backtick code spans without letting unclosed backticks cross paragraphs."""
+    paragraphs = re.split(r"(\r?\n[ \t]*\r?\n)", text)
+    pattern = re.compile(r"(`+)(?!`)(.+?)(?<!`)\1(?!`)", re.DOTALL)
+    return "".join(
+        part if i % 2 == 1 else pattern.sub("", part)
+        for i, part in enumerate(paragraphs)
+    )
+
+
+def _estimate_tokens(text: str) -> int:
+    """Estimate token count deterministically for mixed CJK and ASCII text."""
+    cjk_chars = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+    other_chars = len(text) - cjk_chars
+    return int(cjk_chars + other_chars / 4)
+
+
+def _extract_marker_block(
+    text: str,
+    start_marker: str = DEFAULT_START_MARKER,
+    end_marker: str = DEFAULT_END_MARKER,
+) -> tuple[str, str]:
+    """Extract content between paired markers, reporting ('none'|'corrupted'|'ok', body)."""
+    starts = text.count(start_marker)
+    ends = text.count(end_marker)
+    if starts == 0 and ends == 0:
+        return "none", ""
+    s = text.find(start_marker)
+    e = text.find(end_marker)
+    if starts != 1 or ends != 1 or e <= s:
+        return "corrupted", ""
+    return "ok", text[s + len(start_marker) : e].strip()
+
+
+def _check_context_links(file_path: Path, text: str, target_dir: Path) -> list[str]:
+    """Verify markdown links, @import lines, and source-of-truth paths resolve within target_dir."""
+    errors: list[str] = []
+    cleaned = _strip_fenced_code_blocks(text)
+    cleaned = re.sub(r"<!--.*?-->", "", cleaned, flags=re.DOTALL)
+    source_refs = _SOURCE_REF_RE.findall(cleaned)
+    cleaned_links = _strip_inline_code_spans(cleaned)
+    rel_display = os.path.relpath(file_path, target_dir).replace("\\", "/")
+
+    # 1. Markdown links
+    for match in _MD_LINK_RE.finditer(cleaned_links):
+        raw_target = match.group(1).strip()
+        if raw_target.startswith("<") and raw_target.endswith(">"):
+            raw_target = raw_target[1:-1].strip()
+        if not raw_target or raw_target.startswith("#"):
+            continue
+        if any(ch in raw_target for ch in ("{", "}", "[", "]")):
+            continue
+        if re.match(r"^(?:https?|mailto|tel|data):", raw_target, re.IGNORECASE):
+            continue
+
+        path_part = urllib.parse.unquote(raw_target.split("#", 1)[0].split("?", 1)[0])
+        if not path_part:
+            continue
+        if path_part.startswith("/") or Path(path_part).is_absolute():
+            errors.append(
+                f"{rel_display}: link '{raw_target}' must be project-relative, not absolute."
+            )
+            continue
+
+        try:
+            resolved = (file_path.parent / path_part).resolve()
+        except (OSError, RuntimeError) as exc:
+            errors.append(
+                f"{rel_display}: cannot resolve link '{raw_target}': {exc}"
+            )
+            continue
+        try:
+            resolved.relative_to(target_dir)
+        except ValueError:
+            errors.append(
+                f"{rel_display}: link '{raw_target}' escapes project root ({target_dir})."
+            )
+            continue
+        if not resolved.exists():
+            errors.append(
+                f"{rel_display}: broken link target '{raw_target}' (expected at {resolved})."
+            )
+
+    # 2. Standalone @import lines (e.g. @AGENTS.md, @./AGENTS.md)
+    for raw_imp in _AT_IMPORT_RE.findall(cleaned_links):
+        imp_path = urllib.parse.unquote(raw_imp.strip())
+        if imp_path.startswith("/") or Path(imp_path).is_absolute():
+            errors.append(
+                f"{rel_display}: import '@{raw_imp}' must be project-relative, not absolute."
+            )
+            continue
+
+        try:
+            resolved = (file_path.parent / imp_path).resolve()
+        except (OSError, RuntimeError) as exc:
+            errors.append(
+                f"{rel_display}: cannot resolve import '@{raw_imp}': {exc}"
+            )
+            continue
+        try:
+            resolved.relative_to(target_dir)
+        except ValueError:
+            errors.append(
+                f"{rel_display}: import '@{raw_imp}' escapes project root ({target_dir})."
+            )
+            continue
+        if not resolved.is_file():
+            errors.append(
+                f"{rel_display}: broken @import target '{raw_imp}' (expected at {resolved})."
+            )
+
+    # 3. Backticked Rules Source of Truth / 规则事实源 paths
+    for ref_path in source_refs:
+        try:
+            resolved = resolve_within(target_dir, ref_path.strip(), "Rules Source of Truth")
+        except RuleIOError as exc:
+            errors.append(f"{rel_display}: {exc}")
+            continue
+        if not resolved.is_file():
+            errors.append(
+                f"{rel_display}: broken source reference '{ref_path}' (expected at {resolved})."
+            )
+
+    return errors
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    """Audit agent context files for broken links, sync drift, and context budget (read-only)."""
+    target_dir = _safe_resolve(Path(args.dir))
+    if not target_dir.is_dir():
+        print(f"[ERROR] Target directory does not exist: {target_dir}", file=sys.stderr)
+        return 2
+
+    const_file = resolve_within(target_dir, args.constitution_path, "--constitution-path")
+    const_display = os.path.relpath(const_file, target_dir).replace("\\", "/")
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    expected_inline: str | None = None
+    lang = "en"
+    if const_file.is_dir():
+        raise RuleIOError(f"Cannot read {const_file}: it is a directory, not a file.")
+    if const_file.exists():
+        const_text = read_text(const_file)
+        expected_inline, principles_data, lang = build_summary_content(
+            const_text,
+            const_display,
+            max_rule_len=getattr(args, "max_rule_len", 200),
+            warn_on_truncate=False,
+        )
+        if not principles_data:
+            warnings.append(
+                f"No principles extracted from '{const_display}'; inject will emit a generic fallback."
+            )
+    else:
+        errors.append(f"Constitution file not found: {const_file}")
+
+    agents_arg = getattr(args, "agents", None)
+    target_entries: list[tuple[str, str, Path]] = []
+    if agents_arg is not None:
+        if not any(tok.strip() for tok in agents_arg.split(",")):
+            msg = "No agent targets specified in --agents."
+            print(f"[ERROR] {msg}", file=sys.stderr)
+            errors.append(msg)
+        else:
+            selected_agents, unknown_agents = resolve_target_agents(
+                agents_arg, target_dir, include_default_agents=False
+            )
+            for agent in unknown_agents:
+                msg = f"Unknown agent key: '{agent}'. Supported: {', '.join(AGENT_TARGET_MAP)}"
+                print(f"[ERROR] {msg}", file=sys.stderr)
+                errors.append(msg)
+            for agent in selected_agents:
+                if agent not in AGENT_TARGET_MAP:
+                    continue
+                rel = AGENT_TARGET_MAP[agent]
+                raw = target_dir / rel
+                dest = resolve_within(target_dir, rel, "--agents")
+                if dest.is_dir():
+                    errors.append(f"{rel}: expected a file, found a directory.")
+                elif dest.exists():
+                    target_entries.append((agent, rel, dest))
+                elif _is_symlink_or_junction(raw):
+                    errors.append(f"{rel}: broken symlink target ({dest}).")
+                else:
+                    warnings.append(f"{rel}: requested agent context file does not exist.")
+    else:
+        for agent, rel in AGENT_TARGET_MAP.items():
+            raw = target_dir / rel
+            if raw.exists() or _is_symlink_or_junction(raw):
+                dest = resolve_within(target_dir, rel, "--dir")
+                if dest.is_dir():
+                    errors.append(f"{rel}: expected a file, found a directory.")
+                elif dest.exists():
+                    target_entries.append((agent, rel, dest))
+                else:
+                    errors.append(f"{rel}: broken symlink target ({dest}).")
+
+    raw_agents_path = target_dir / AGENT_TARGET_MAP["agents"]
+    agents_path: Path | None = None
+    if raw_agents_path.exists() or _is_symlink_or_junction(raw_agents_path):
+        agents_path = resolve_within(target_dir, AGENT_TARGET_MAP["agents"], "--dir")
+
+    agents_marker_state = "none"
+    agents_actual_block = ""
+    if agents_path is not None and agents_path.is_file():
+        agents_marker_state, agents_actual_block = _extract_marker_block(read_text(agents_path))
+
+    agents_in_entries = any(agent == "agents" for agent, _, _ in target_entries)
+    checked_pointer_hub = False
+    managed_count = 0
+
+    max_entry_lines = getattr(args, "max_entry_lines", 120)
+    max_tokens = getattr(args, "max_tokens", 4000)
+
+    for agent, rel_path, file_path in target_entries:
+        text = read_text(file_path)
+        errors.extend(_check_context_links(file_path, text, target_dir))
+
+        marker_state, actual_block = _extract_marker_block(text)
+        if marker_state == "corrupted":
+            errors.append(
+                f"{rel_path}: unpaired or corrupted boundary markers "
+                f"({DEFAULT_START_MARKER} / {DEFAULT_END_MARKER})."
+            )
+        elif marker_state == "ok":
+            managed_count += 1
+            if expected_inline is not None:
+                if agent == "agents":
+                    if actual_block != expected_inline.strip():
+                        errors.append(
+                            f"{rel_path}: injected rules block is out of sync with "
+                            f"'{const_display}'; re-run inject."
+                        )
+                else:
+                    expected_pointer = build_pointer_content(
+                        agent, file_path, target_dir, const_file, const_display, lang
+                    ).strip()
+                    if actual_block == expected_pointer:
+                        if not agents_in_entries and not checked_pointer_hub:
+                            checked_pointer_hub = True
+                            if agents_path is None or not agents_path.is_file():
+                                warnings.append(
+                                    f"{rel_path} uses pointer mode, but AGENTS.md has no injected rules "
+                                    "block yet; run inject including 'agents'."
+                                )
+                            elif agents_marker_state == "corrupted":
+                                errors.append(
+                                    f"{AGENT_TARGET_MAP['agents']}: unpaired or corrupted boundary markers "
+                                    f"({DEFAULT_START_MARKER} / {DEFAULT_END_MARKER})."
+                                )
+                            elif agents_marker_state == "none":
+                                warnings.append(
+                                    f"{rel_path} uses pointer mode, but AGENTS.md has no injected rules "
+                                    "block yet; run inject including 'agents'."
+                                )
+                            elif agents_actual_block != expected_inline.strip():
+                                errors.append(
+                                    f"{AGENT_TARGET_MAP['agents']}: injected rules block is out of sync with "
+                                    f"'{const_display}'; re-run inject."
+                                )
+                        elif agents_in_entries and agents_marker_state == "none":
+                            warnings.append(
+                                f"{rel_path} uses pointer mode, but AGENTS.md has no injected rules "
+                                "block yet; run inject including 'agents'."
+                            )
+                    elif actual_block != expected_inline.strip():
+                        errors.append(
+                            f"{rel_path}: injected rules block is out of sync with "
+                            f"'{const_display}'; re-run inject."
+                        )
+
+        line_count = len(text.splitlines())
+        est_tokens = _estimate_tokens(text)
+        if agent == "agents" and max_entry_lines > 0 and line_count > max_entry_lines:
+            warnings.append(
+                f"{rel_path} has {line_count} lines (budget: {max_entry_lines}); "
+                "keep L0 entry lean and move details to docs or .specify/."
+            )
+        if max_tokens > 0 and est_tokens > max_tokens:
+            warnings.append(
+                f"{rel_path} estimated at ~{est_tokens} tokens (budget: {max_tokens})."
+            )
+
+    for warning in warnings:
+        print(f"[WARN] {warning}", file=sys.stderr)
+
+    strict = getattr(args, "strict", False)
+    if errors or (strict and warnings):
+        print("[FAIL] Context audit errors:")
+        for err in errors:
+            print(f"  - {err}")
+        if strict and warnings:
+            print("  - Audit failed under --strict due to warning(s) above.")
+        return 1
+
+    if not target_entries:
+        print(f"[NOTICE] No agent context files found to audit in {target_dir}.")
+        return 0
+
+    if managed_count == 0:
+        print(
+            f"[PASS] Audited {len(target_entries)} agent context file(s): "
+            "links valid, no managed rules blocks found."
+        )
+    else:
+        print(
+            f"[PASS] Audited {len(target_entries)} agent context file(s): "
+            f"links valid, {managed_count} managed rules block(s) in sync."
+        )
+    return 0
+
+
+INVENTORY_SKIP_DIRS: frozenset[str] = frozenset({
+    ".git",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "dist",
+    "build",
+    "target",
+    ".tox",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".next",
+    ".nuxt",
+})
+
+MANIFEST_STACK_MAP: dict[str, str] = {
+    "pyproject.toml": "python",
+    "requirements.txt": "python",
+    "setup.py": "python",
+    "Pipfile": "python",
+    "package.json": "node",
+    "tsconfig.json": "typescript",
+    "go.mod": "go",
+    "Cargo.toml": "rust",
+    "pom.xml": "java",
+    "build.gradle": "java",
+    "build.gradle.kts": "kotlin",
+    "CMakeLists.txt": "c/c++",
+    "Makefile": "make",
+    "Dockerfile": "docker",
+    "docker-compose.yml": "docker",
+    "docker-compose.yaml": "docker",
+}
+
+CODE_FILE_EXTENSIONS: frozenset[str] = frozenset({
+    ".py",
+    ".js",
+    ".ts",
+    ".tsx",
+    ".jsx",
+    ".go",
+    ".rs",
+    ".java",
+    ".kt",
+    ".c",
+    ".cc",
+    ".cpp",
+    ".h",
+    ".hpp",
+    ".rb",
+    ".php",
+    ".cs",
+    ".swift",
+    ".sh",
+})
+
+GOVERNANCE_DOC_CANDIDATES: tuple[str, ...] = (
+    ".specify/memory/constitution.md",
+    "ARCHITECTURE.md",
+    "CONTRIBUTING.md",
+    "DESIGN.md",
+    "README.en.md",
+    "README.md",
+    "docs",
+    "templates",
+)
+
+
+def _is_test_code_file(rel_parts: tuple[str, ...], suffix: str) -> bool:
+    """Return True if a relative code path belongs to tests."""
+    lowered_dirs = [p.lower() for p in rel_parts[:-1]]
+    if any(d in ("test", "tests", "__tests__") for d in lowered_dirs):
+        return True
+    fname = rel_parts[-1].lower()
+    return (
+        fname.startswith("test_")
+        or fname.endswith(f"_test{suffix}")
+        or fname.endswith(f".test{suffix}")
+        or fname.endswith(f".spec{suffix}")
+    )
+
+
+def collect_project_inventory(
+    target_dir: Path,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, object]:
+    """Collect a deterministic, read-only snapshot of an existing or empty project."""
+    source_file_count = 0
+    test_file_count = 0
+    walked = 0
+    walk_truncated = False
+
+    for dirpath, dirnames, filenames in os.walk(target_dir):
+        dirnames[:] = sorted(d for d in dirnames if d not in INVENTORY_SKIP_DIRS)
+        rel_dir = Path(dirpath).relative_to(target_dir)
+        for fname in sorted(filenames):
+            walked += 1
+            if walked > 5000:
+                walk_truncated = True
+                break
+            suffix = Path(fname).suffix.lower()
+            if suffix not in CODE_FILE_EXTENSIONS:
+                continue
+            rel_parts = rel_dir.parts + (fname,)
+            if _is_test_code_file(rel_parts, suffix):
+                test_file_count += 1
+            else:
+                source_file_count += 1
+        if walk_truncated:
+            break
+
+    manifests: list[str] = []
+    tech_stacks: list[str] = []
+    for manifest_name, stack in MANIFEST_STACK_MAP.items():
+        if (target_dir / manifest_name).is_file():
+            manifests.append(manifest_name)
+            tech_stacks.append(stack)
+    if (target_dir / ".github" / "workflows").is_dir():
+        manifests.append(".github/workflows")
+
+    manifests = sorted(set(manifests))
+    tech_stacks = list(dict.fromkeys(tech_stacks))
+
+    active_agents = [agent for agent, _ in detect_active_agents(env=env)]
+    on_disk_tools = detect_agent_signatures(target_dir)
+
+    context_files: list[dict[str, object]] = []
+    for agent, rel_path in AGENT_TARGET_MAP.items():
+        ctx_path = target_dir / rel_path
+        if ctx_path.exists() or _is_symlink_or_junction(ctx_path):
+            resolved_ctx = resolve_within(target_dir, rel_path, "--dir")
+            if resolved_ctx.is_file():
+                text = read_text(resolved_ctx)
+                marker_state, _ = _extract_marker_block(text)
+                if marker_state == "ok":
+                    status = "managed"
+                elif marker_state == "corrupted":
+                    status = "corrupted-markers"
+                else:
+                    status = "unmanaged"
+                context_files.append({
+                    "agent": agent,
+                    "path": rel_path,
+                    "status": status,
+                    "lines": len(text.splitlines()),
+                })
+
+    legacy_candidates: list[dict[str, str]] = []
+    if (target_dir / ".cursorrules").exists():
+        note = (
+            "legacy-alongside-new"
+            if (target_dir / ".cursor" / "rules").is_dir()
+            else "legacy-format"
+        )
+        legacy_candidates.append({"path": ".cursorrules", "note": note})
+
+    governance_docs = [
+        candidate for candidate in sorted(GOVERNANCE_DOC_CANDIDATES)
+        if (target_dir / candidate).exists()
+    ]
+    has_constitution = (target_dir / ".specify" / "memory" / "constitution.md").is_file()
+    has_context_files = bool(context_files)
+    has_tool_configs = bool(on_disk_tools)
+    arch_doc_names = {"ARCHITECTURE.md", "DESIGN.md", "docs", "templates"}
+    has_arch_docs = any(doc in arch_doc_names for doc in governance_docs)
+    total_code_files = source_file_count + test_file_count
+
+    if (
+        not walk_truncated
+        and total_code_files == 0
+        and not manifests
+        and not has_context_files
+        and not has_constitution
+        and not legacy_candidates
+        and not has_tool_configs
+        and not has_arch_docs
+    ):
+        scale = "greenfield"
+        recommended_mode = "greenfield"
+        scaffold_advice = (
+            "Empty or uninitialized project: follow the 5-stage greenfield workflow "
+            "(clarify -> tech stack -> constitution -> scaffold -> audit)."
+        )
+    elif (
+        not walk_truncated
+        and total_code_files <= 2
+        and test_file_count == 0
+        and not manifests
+        and not has_context_files
+        and not has_constitution
+        and not legacy_candidates
+        and not has_tool_configs
+        and not has_arch_docs
+    ):
+        scale = "trivial"
+        recommended_mode = "lightweight"
+        scaffold_advice = (
+            "Small or prototype footprint (<=2 files, no manifest or tests): "
+            "prefer lightweight dialogue constraints over full .specify/ + templates/ scaffolding "
+            "unless long-term evolution is planned."
+        )
+    else:
+        scale = "brownfield"
+        recommended_mode = "brownfield"
+        scaffold_advice = (
+            "Existing project detected: skip from-scratch tech selection; "
+            "classify existing docs and rules as live / leftover / ghost, confirm "
+            "convergence plan with the user, then init/inject non-invasively."
+        )
+
+    return {
+        "root": str(target_dir),
+        "recommended_mode": recommended_mode,
+        "scale": scale,
+        "scaffold_advice": scaffold_advice,
+        "manifests": manifests,
+        "tech_stacks": tech_stacks,
+        "source_file_count": source_file_count,
+        "test_file_count": test_file_count,
+        "walk_truncated": walk_truncated,
+        "active_agents": active_agents,
+        "on_disk_tools": on_disk_tools,
+        "context_files": context_files,
+        "legacy_candidates": legacy_candidates,
+        "governance_docs": governance_docs,
+        "has_constitution": has_constitution,
+    }
+
+
+def cmd_inventory(args: argparse.Namespace) -> int:
+    """Inspect an existing repository for mode selection and brownfield adoption (read-only)."""
+    target_dir = _safe_resolve(Path(args.dir))
+    if not target_dir.is_dir():
+        print(f"[ERROR] Target directory does not exist: {target_dir}", file=sys.stderr)
+        return 2
+
+    report = collect_project_inventory(target_dir)
+
+    if report.get("walk_truncated"):
+        print(
+            "[WARN] Directory scan stopped at 5000 files; source/test counts are truncated "
+            "and mode escalated to brownfield.",
+            file=sys.stderr,
+        )
+
+    if getattr(args, "json", False):
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+
+    active = report["active_agents"]
+    stacks = report["tech_stacks"]
+    manifests = report["manifests"]
+    docs = report["governance_docs"]
+    contexts = report["context_files"]
+    legacy = report["legacy_candidates"]
+
+    print(f"Project root          : {report['root']}")
+    print(f"Recommended mode      : {report['recommended_mode']} (scale: {report['scale']})")
+    print(f"Guidance              : {report['scaffold_advice']}")
+    print(f"Active runtime agent  : {', '.join(active) if active else 'none'}")  # type: ignore[arg-type]
+    print(f"Tech stack            : {', '.join(stacks) if stacks else 'none detected'}")  # type: ignore[arg-type]
+    print(f"Manifests / CI        : {', '.join(manifests) if manifests else 'none detected'}")  # type: ignore[arg-type]
+    print(
+        f"Code footprint        : {report['source_file_count']} source file(s), "
+        f"{report['test_file_count']} test file(s)"
+        + (" [truncated at 5000 files]" if report.get("walk_truncated") else "")
+    )
+    print(f"Governance docs       : {', '.join(docs) if docs else 'none'}")  # type: ignore[arg-type]
+
+    if contexts:
+        print("Agent context files   :")
+        for entry in contexts:  # type: ignore[attr-defined]
+            print(f"  - [{entry['status']}] {entry['path']} ({entry['lines']} lines)")
+    else:
+        print("Agent context files   : none")
+
+    if legacy:
+        print("Legacy candidates     :")
+        for item in legacy:  # type: ignore[attr-defined]
+            print(f"  - {item['path']} ({item['note']})")
+
+    recommended = report["recommended_mode"]
+    if recommended == "greenfield":
+        print(
+            "\nRead-only inventory only: greenfield workspace detected — follow the 5-stage "
+            "greenfield workflow (clarify -> tech stack -> constitution -> init -> inject) "
+            "after confirming requirements with the user."
+        )
+    elif recommended == "lightweight":
+        print(
+            "\nRead-only inventory only: trivial footprint detected — align rules briefly "
+            "in dialogue and avoid heavy .specify/ + templates/ scaffolding unless growth is planned."
+        )
+    else:
+        print(
+            "\nRead-only inventory only: classify findings as live / leftover / ghost and "
+            "confirm a convergence plan with the user before writing any file."
+        )
+    return 0
+
+
+def _non_negative_int(value: str) -> int:
+    """Argparse type validator requiring an integer >= 0."""
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from exc
+    if parsed < 0:
+        raise argparse.ArgumentTypeError(f"must be a non-negative integer, got {parsed}")
+    return parsed
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="scaffold_rules.py",
@@ -1156,6 +2159,12 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--dir", default=".", help="Target project root directory")
     p_init.add_argument("--name", default="", help="Project name")
     p_init.add_argument("--purpose", default="", help="Project purpose description")
+    p_init.add_argument(
+        "--lang",
+        choices=("zh", "en"),
+        default="zh",
+        help="Language for initialized constitution and AGENTS.md templates: 'zh' (default) or 'en'",
+    )
     p_init.add_argument("--force", action="store_true", help="Force overwrite existing files")
 
     # Detect
@@ -1167,12 +2176,24 @@ def main(argv: list[str] | None = None) -> int:
     p_detect.add_argument(
         "--fail-if-empty",
         action="store_true",
-        help="Exit with code 1 if no tool signatures are detected (default: exit 0 with notice)",
+        help="Exit with code 1 if no tool signatures are detected (or no active agent under --active-only; default: exit 0 with notice)",
     )
     p_detect.add_argument(
         "--active-only",
         action="store_true",
         help="Print only the detected active runtime agent key or 'none'",
+    )
+
+    # Inventory
+    p_inv = subparsers.add_parser(
+        "inventory",
+        help="Inspect an existing repository for mode selection and brownfield adoption (read-only)",
+    )
+    p_inv.add_argument("--dir", default=".", help="Target project root directory")
+    p_inv.add_argument(
+        "--json",
+        action="store_true",
+        help="Print machine-readable JSON inventory",
     )
 
     # Inject
@@ -1183,8 +2204,9 @@ def main(argv: list[str] | None = None) -> int:
         required=True,
         help="Comma-separated agent keys to inject into: "
              f"{', '.join(AGENT_TARGET_MAP)}, or 'auto' / 'current'. "
-             "'auto' automatically binds 'agents' + active runtime agent + on-disk detected tools. "
-             "'current' binds 'agents' + active runtime agent. "
+             "'auto' binds 'agents' + active runtime agent(s) + on-disk detected tools, "
+             "and 'current' binds 'agents' + active runtime agent(s); use either shortcut "
+             "only after confirming the detected scope with the user. "
              "Deliberately has no default: injecting into a tool the user does not "
              "use litters their repository, so the target set must be an explicit "
              "decision (run 'detect' first, then confirm with the user).",
@@ -1195,9 +2217,18 @@ def main(argv: list[str] | None = None) -> int:
         help="Project-relative path to constitution file",
     )
     p_inject.add_argument(
+        "--mode",
+        choices=("inline", "pointer"),
+        default="inline",
+        help="Injection mode: 'inline' (default) writes the rule summary into each target; "
+             "'pointer' keeps the full summary in AGENTS.md and writes lightweight pointers "
+             "(@AGENTS.md / @./AGENTS.md / relative links) to other confirmed targets "
+             "(requires 'agents' in --agents or an existing managed AGENTS.md; enforced under --strict).",
+    )
+    p_inject.add_argument(
         "--strict",
         action="store_true",
-        help="Fail with exit code 1 if zero principles are extracted from constitution",
+        help="Fail with exit code 1 if zero principles are extracted from constitution or --mode pointer lacks a managed AGENTS.md",
     )
     p_inject.add_argument(
         "--dry-run",
@@ -1208,7 +2239,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_inject.add_argument(
         "--max-rule-len",
-        type=int,
+        type=_non_negative_int,
         default=200,
         help="Maximum character length per extracted summary rule (default: 200, 0 to disable truncation)",
     )
@@ -1219,7 +2250,10 @@ def main(argv: list[str] | None = None) -> int:
     p_eject.add_argument(
         "--agents",
         required=True,
-        help=f"Comma-separated agent keys to eject rules from: {', '.join(AGENT_TARGET_MAP)}, or 'auto' / 'current'",
+        help="Comma-separated agent keys to eject rules from: "
+             f"{', '.join(AGENT_TARGET_MAP)}, or 'auto' / 'current'. "
+             "'current' targets only the active runtime agent(s) without implicitly "
+             "including 'agents'; 'auto' targets active runtime agent(s) + on-disk detected tools.",
     )
     p_eject.add_argument(
         "--dry-run",
@@ -1236,6 +2270,46 @@ def main(argv: list[str] | None = None) -> int:
         help="Project-relative path to constitution file",
     )
 
+    # Audit
+    p_audit = subparsers.add_parser(
+        "audit",
+        help="Audit agent context files for broken links, sync drift, and context budget (read-only)",
+    )
+    p_audit.add_argument("--dir", default=".", help="Target project root directory")
+    p_audit.add_argument(
+        "--constitution-path",
+        default=".specify/memory/constitution.md",
+        help="Project-relative path to constitution file",
+    )
+    p_audit.add_argument(
+        "--agents",
+        default=None,
+        help="Optional comma-separated agent keys to audit (e.g. 'agents,claude,cursor', 'auto', or 'current'; default: all existing context files)",
+    )
+    p_audit.add_argument(
+        "--max-rule-len",
+        type=_non_negative_int,
+        default=200,
+        help="Maximum character length used when checking sync against constitution (default: 200, 0 disables)",
+    )
+    p_audit.add_argument(
+        "--max-entry-lines",
+        type=_non_negative_int,
+        default=120,
+        help="Line budget warning threshold for AGENTS.md (default: 120, 0 disables)",
+    )
+    p_audit.add_argument(
+        "--max-tokens",
+        type=_non_negative_int,
+        default=4000,
+        help="Estimated token budget warning threshold per context file (default: 4000, 0 disables)",
+    )
+    p_audit.add_argument(
+        "--strict",
+        action="store_true",
+        help="Treat audit warnings (such as missing targets or context budget alerts) as exit code 1 failures",
+    )
+
     args = parser.parse_args(argv)
 
     try:
@@ -1243,12 +2317,16 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_init(args)
         elif args.subcommand == "detect":
             return cmd_detect(args)
+        elif args.subcommand == "inventory":
+            return cmd_inventory(args)
         elif args.subcommand == "inject":
             return cmd_inject(args)
         elif args.subcommand == "eject":
             return cmd_eject(args)
         elif args.subcommand == "validate":
             return cmd_validate(args)
+        elif args.subcommand == "audit":
+            return cmd_audit(args)
     except RuleIOError as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 2
