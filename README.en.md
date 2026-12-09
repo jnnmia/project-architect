@@ -6,6 +6,8 @@
 
 Project Architect is an engineering governance and architecture scaffolding tool designed for AI-assisted software development. It guides technology stack selection through quantified decision trees, establishes non-negotiable project ground rules as hard constraints, and synchronizes rules across Cursor, Claude Code, GitHub Copilot, and Gemini CLI using non-invasive boundary markers.
 
+> **Sister Skill**: For non-engineering knowledge workflows (research, long-form writing, client delivery, and curated knowledge bases), use **[workspace-architect](https://github.com/jnnmia/workspace-architect)**; both skills use orthogonal boundary markers and can safely coexist in hybrid repositories.
+
 ---
 
 ## Table of Contents

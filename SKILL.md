@@ -19,6 +19,8 @@ metadata:
 
 面向新项目立项（Greenfield）与存量仓库收敛（Brownfield）的工程规范脚手架。先判断规模是否值得建架，再确立分层、单测与依赖控制底线，避免后续 AI 辅助编码随意膨胀依赖或偏离既定架构。
 
+> **定位边界**：本技能服务**软件工程研发项目**（代码库、CLI/API/Web 应用等）。若任务属于非工程领域（行业调研、长文写作、客户方案交付或知识库沉淀），请改用姊妹技能 **[workspace-architect](https://github.com/jnnmia/workspace-architect)**。
+
 ---
 
 ## 模式选择与防过度脚手架守卫 (Mode Selection & Escalation Guard)

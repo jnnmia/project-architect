@@ -6,6 +6,8 @@
 
 Project Architect 是一个面向 AI 辅助研发的工程规范与架构脚手架工具。它通过量化决策树引导技术选型，确立不可违背的项目底线规则（Ground Rules），并通过边界标记将工程纪律安全同步至 Cursor、Claude Code、GitHub Copilot、Gemini CLI 等多 Agent 开发环境。
 
+> **姊妹技能**：面向非工程知识工作（行业调研、长文写作、咨询交付与专题知识库沉淀），请使用 **[workspace-architect](https://github.com/jnnmia/workspace-architect)**；两者采用正交边界标记，可在同一混合仓库内安全共存。
+
 ---
 
 ## 目录
