@@ -57,19 +57,27 @@ Supports both **Greenfield** and **Brownfield** workflows with an explicit escal
 
 ## Supported AI Agents
 
-Project Architect distributes rules to major AI programming environments:
+Project Architect distributes rules to 15 major international and Chinese AI programming environments:
 
-| Tool | Target Context File | Injection Strategy |
-|---|---|---|
-| **Universal Agents** | `AGENTS.md` | Marker-wrapped single entry point across agents |
-| **Claude Code** | `CLAUDE.md` | Marker-wrapped, preserving user header commands |
-| **Cursor IDE** | `.cursor/rules/project-rules.mdc` | Automatically injects YAML frontmatter (`alwaysApply: true`) |
-| **GitHub Copilot** | `.github/copilot-instructions.md` | Marker-wrapped repository-wide guidelines |
-| **Google Gemini CLI** | `GEMINI.md` | Marker-wrapped global and project rules |
-| **Windsurf** | `.windsurf/rules/project-rules.md` | Marker-wrapped Cascade engine rule directory |
-| **Trae** | `.trae/rules/project_rules.md` | Marker-wrapped ByteDance Trae context |
-| **Cline** | `.clinerules` | Marker-wrapped VS Code Cline extension |
-| **Continue** | `.continue/prompts/project-rules.md` | Marker-wrapped Continue rule prompt path |
+| Tool | CLI Key | Target Context File | Injection Strategy |
+|---|---|---|---|
+| **Universal Agents / Kimi / Doubao Work / Qwen Go** | `agents` | `AGENTS.md` | Marker-wrapped single entry point (aliases: `kimi`, `doubao`, `doubao-work`, `qwen-go`, `qwengo`, `qwenwork`) |
+| **Claude Code** | `claude` | `CLAUDE.md` | Marker-wrapped, preserving user header commands |
+| **Cursor IDE** | `cursor` | `.cursor/rules/project-rules.mdc` | Automatically injects YAML frontmatter (`alwaysApply: true`) |
+| **GitHub Copilot** | `copilot` | `.github/copilot-instructions.md` | Marker-wrapped repository-wide guidelines |
+| **Google Gemini CLI** | `gemini` | `GEMINI.md` | Marker-wrapped global and project rules |
+| **Windsurf** | `windsurf` | `.windsurf/rules/project-rules.md` | Marker-wrapped Cascade engine rule directory |
+| **Trae** | `trae` | `.trae/rules/project_rules.md` | Marker-wrapped ByteDance Trae context |
+| **Cline / Roo Code** | `cline` | `.clinerules` | Marker-wrapped VS Code Cline extension |
+| **Continue** | `continue` | `.continue/prompts/project-rules.md` | Marker-wrapped Continue rule prompt path |
+| **CodeBuddy / WorkBuddy** | `codebuddy` | `CODEBUDDY.md` | Marker-wrapped Tencent CodeBuddy & WorkBuddy shared instructions (alias: `workbuddy`) |
+| **Qoder (Alibaba Qoder)** | `qoder` | `.qoder/rules/project-rules.md` | Automatically injects YAML frontmatter (`trigger: always_on`) |
+| **Qwen Code CLI** | `qwen` | `QWEN.md` | Marker-wrapped Alibaba Qwen Code CLI root instructions |
+| **Tongyi Lingma** | `lingma` | `.lingma/rules/project-rules.md` | Marker-wrapped Alibaba Tongyi Lingma rule directory |
+| **Baidu Comate / Zulu** | `comate` | `.comate/rules/project-rules.mdr` | Marker-wrapped Baidu Comate `.mdr` rule file |
+| **iFlow CLI** | `iflow` | `IFLOW.md` | Marker-wrapped Alibaba iFlow CLI root instructions |
+
+> **Friendly Aliases Without Repo Pollution**: Clients that follow the official `CODEBUDDY.md` or `AGENTS.md` standard (WorkBuddy, Doubao Work, QwenWork / Qwen Go, Kimi Code CLI) can be passed directly by name (for example `--agents workbuddy` or `--agents doubao`); the CLI normalizes them to their official target file without inventing non-standard filenames.
 
 ### Inject Only What You Use
 
@@ -91,7 +99,7 @@ So the target set is always a confirmed subset, in three steps:
    A tool you did not mention is never touched, even if it was detected.
 
 `AGENTS.md` is the exception: it is the tool-agnostic entry point that `init` creates
-anyway, so it can ride along as a default. The other eight targets must each be confirmed.
+anyway, so it can ride along as a default. The other fourteen targets must each be confirmed.
 
 `--agents` has **no default value** for this reason. Omitting it is an error
 (exit code `2`) rather than a silent injection of a whole rule set. `--agents current`
@@ -413,6 +421,7 @@ Issues and Merge Requests are welcome. Before contributing, please review the de
 
 | Version | Release Date | Description |
 |---|---|---|
+| **v1.4.0** | 2026-12-09 | Expands domestic Chinese AI coding & agent ecosystem support (15 canonical targets + 7 official standard aliases): adds Tencent CodeBuddy / WorkBuddy (`CODEBUDDY.md`), Alibaba Qoder (`.qoder/rules/project-rules.md` with automatic `trigger: always_on` YAML frontmatter injection and audit validation), Qwen Code CLI (`QWEN.md`), Tongyi Lingma (`.lingma/rules/project-rules.md`), Baidu Comate / Zulu (`.comate/rules/project-rules.mdr`), and iFlow CLI (`IFLOW.md`); adds `workbuddy`, `doubao`, `doubao-work`, `qwen-go`, `qwengo`, `qwenwork`, and `kimi` friendly aliases with full runtime environment, terminal/askpass, ancestor-process, and on-disk auto-detection. Test suite: 133 -> 138 cases. |
 | **v1.3.0** | 2026-12-09 | Introduces L0 router entry templates (`AGENTS.md`) and bilingual initialization (`init --lang zh/en`); adds `--mode pointer` single-hub sync, read-only `audit` (link resolution, marker integrity, sync drift, context budgets), and read-only `inventory` with brownfield adoption guardrails (`greenfield` / `lightweight` / `brownfield` and `live / leftover / ghost` classification); hardens symlink containment, marker normalization, Markdown link parsing, and exit code 2 I/O handling; drops duplicate `README.zh-CN.md`, refreshes `examples/minimal-cli`, and requires Python 3.9+. Test suite: 83 -> 133 cases. |
 | **v1.2.1** | 2026-10-15 | Adds automatic recognition of active agent tools from runtime environment (`CLAUDE_CODE`, `CURSOR_AGENT`, `ANTIGRAVITY_AGENT`, `GEMINI_CLI`, `WINDSURF_AGENT`, `TRAE_AGENT`, etc.); adds `--active-only` flag to `detect`; natively supports `--agents auto` (resolves active agent + on-disk traces) and `--agents current` in `inject` and `eject`. |
 | **v1.2.0** | 2026-09-18 | Adds reverse rollback and cleanup subcommand `eject` (with marker stripping, pure generated file removal, and `--dry-run`); expands agent ecosystem with native Cline (`.clinerules`) and Continue (`.continue/prompts/project-rules.md`) support; adjusts `detect` default exit code to 0 on empty project (adds `--fail-if-empty` for strict CI); validates Chinese normative assertions (必须/严禁/不得/禁止) and rationale terms; adds `--max-rule-len` (default 200, 0 disables). Test suite: 61 → 68 cases. |

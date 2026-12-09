@@ -57,19 +57,27 @@ Project Architect 将技术选型与架构原则沉淀为结构化的核心规�
 
 ## 支持的 AI 工具
 
-脚手架原生支持将规约分发至以下主流 AI 编码环境：
+脚手架原生支持将规约分发至以下 15 类主流国内外 AI 编码与 Agent 环境：
 
-| 工具名称 | 规则载体文件 | 注入处理方式 |
-|---|---|---|
-| **Universal Agents** | `AGENTS.md` | 标记包裹，作为跨 Agent 统一事实源入口 |
-| **Claude Code** | `CLAUDE.md` | 标记包裹，保留文件头部用户自定义命令 |
-| **Cursor IDE** | `.cursor/rules/project-rules.mdc` | 自动补全 YAML Frontmatter (`alwaysApply: true`) |
-| **GitHub Copilot** | `.github/copilot-instructions.md` | 标记包裹，写入项目级指令 |
-| **Google Gemini CLI** | `GEMINI.md` | 标记包裹，对接全局与项目级规约 |
-| **Windsurf** | `.windsurf/rules/project-rules.md` | 标记包裹，适配 Cascade 引擎规则目录 |
-| **Trae** | `.trae/rules/project_rules.md` | 标记包裹，适配 ByteDance Trae 上下文 |
-| **Cline** | `.clinerules` | 标记包裹，适配 VS Code Cline 扩展 |
-| **Continue** | `.continue/prompts/project-rules.md` | 标记包裹，适配 Continue 规则提示词路径 |
+| 工具名称 | CLI Key | 规则载体文件 | 注入处理方式 |
+|---|---|---|---|
+| **Universal Agents / Kimi / 豆包工作 / 千问 Go** | `agents` | `AGENTS.md` | 标记包裹，作为跨 Agent 统一事实源入口（支持别名 `kimi`、`doubao`、`doubao-work`、`qwen-go`、`qwengo`、`qwenwork`） |
+| **Claude Code** | `claude` | `CLAUDE.md` | 标记包裹，保留文件头部用户自定义命令 |
+| **Cursor IDE** | `cursor` | `.cursor/rules/project-rules.mdc` | 自动补全 YAML Frontmatter (`alwaysApply: true`) |
+| **GitHub Copilot** | `copilot` | `.github/copilot-instructions.md` | 标记包裹，写入项目级指令 |
+| **Google Gemini CLI** | `gemini` | `GEMINI.md` | 标记包裹，对接全局与项目级规约 |
+| **Windsurf** | `windsurf` | `.windsurf/rules/project-rules.md` | 标记包裹，适配 Cascade 引擎规则目录 |
+| **Trae** | `trae` | `.trae/rules/project_rules.md` | 标记包裹，适配字节跳动 Trae 上下文 |
+| **Cline / Roo Code** | `cline` | `.clinerules` | 标记包裹，适配 VS Code Cline 扩展 |
+| **Continue** | `continue` | `.continue/prompts/project-rules.md` | 标记包裹，适配 Continue 规则提示词路径 |
+| **CodeBuddy / WorkBuddy** | `codebuddy` | `CODEBUDDY.md` | 标记包裹，适配腾讯 CodeBuddy 与 WorkBuddy 共享项目级指令（支持别名 `workbuddy`） |
+| **Qoder (阿里 Qoder)** | `qoder` | `.qoder/rules/project-rules.md` | 自动补全 YAML Frontmatter (`trigger: always_on`) |
+| **Qwen Code CLI** | `qwen` | `QWEN.md` | 标记包裹，适配阿里 Qwen Code CLI 根目录规约 |
+| **通义灵码 (Tongyi Lingma)** | `lingma` | `.lingma/rules/project-rules.md` | 标记包裹，适配通义灵码规则目录 |
+| **百度文心快码 (Comate / Zulu)** | `comate` | `.comate/rules/project-rules.mdr` | 标记包裹，适配百度 Comate `.mdr` 规则文件 |
+| **iFlow CLI (心流)** | `iflow` | `IFLOW.md` | 标记包裹，适配阿里心流 CLI 根目录规约 |
+
+> **别名与零污染原则**：对遵循 `CODEBUDDY.md` 或 `AGENTS.md` 开放标准的客户端（WorkBuddy、豆包工作、千问 Go / QwenWork、Kimi Code CLI），可直接传入对应别名（如 `--agents workbuddy` 或 `--agents doubao`），脚手架会自动归一化至官方规范文件，避免捏造非标准文件名。
 
 ### 只注入你在用的工具
 
@@ -84,7 +92,7 @@ Project Architect 将技术选型与架构原则沉淀为结构化的核心规�
 3. **只注入确认过的** —— `--agents` 只带确认过的键（只有在用户明确同意采用 `detect` 展示的范围后，才可使用 `current` 或 `auto` 作为快捷参数）。没被提到的工具一个都不碰，**即使探测到了**。
 
 `AGENTS.md` 是例外：它是跨工具通用入口，`init` 本来就会创建，因此可作默认随附项。
-其余 8 个目标一律逐个确认。
+其余 14 个目标一律逐个确认。
 
 正因如此，`--agents` **没有默认值** —— 省略会直接报错（退出码 `2`），而不是静默注入一整套规则文件。`--agents current` 与 `--agents auto` 仅用于在用户确认范围后显式绑定对应目标，不可跳过确认步骤。
 
@@ -399,6 +407,7 @@ pytest -v
 
 | 版本 | 发布日期 | 变更说明 |
 |---|---|---|
+| **v1.4.0** | 2026-12-09 | 全面扩展国产 AI 编码与 Agent 生态支持（总计 15 类标准目标 + 7 个官方规范别名）：新增腾讯 CodeBuddy / WorkBuddy（`CODEBUDDY.md`）、阿里 Qoder（`.qoder/rules/project-rules.md`，自动补全并审计 `trigger: always_on` Frontmatter）、Qwen Code CLI（`QWEN.md`）、通义灵码（`.lingma/rules/project-rules.md`）、百度文心快码 Comate / Zulu（`.comate/rules/project-rules.mdr`）与 iFlow CLI（`IFLOW.md`）；新增 `workbuddy`、`doubao`、`doubao-work`、`qwen-go`、`qwengo`、`qwenwork`、`kimi` 别名归一化，支持环境变量、终端/askpass、父进程与落盘痕迹全链路自动探测。测试用例 133 -> 138。 |
 | **v1.3.0** | 2026-12-09 | 引入 L0 路由入口模板（`AGENTS.md`）与双语初始化（`init --lang zh/en`）；新增 `--mode pointer` 单点同步、`audit` 只读上下文审计（断链、标记完整性、同步漂移、体积预算）与 `inventory` 存量盘点（`greenfield` / `lightweight` / `brownfield` 与 `live / leftover / ghost` 收敛指南）；全面加固符号链接隔离、损坏标记归一化、Markdown 链接解析与 I/O 退出码契约；移除冗余 `README.zh-CN.md`，同步 `examples/minimal-cli`，要求 Python 3.9+。测试用例 83 -> 133。 |
 | **v1.2.1** | 2026-10-15 | 支持自动识别当前正在使用的 Agent 工具（检测 `CLAUDE_CODE`、`CURSOR_AGENT`、`ANTIGRAVITY_AGENT`、`GEMINI_CLI`、`WINDSURF_AGENT`、`TRAE_AGENT` 等环境变量与运行时特征）；`detect` 增加 `--active-only` 查询标志；`inject` / `eject` 原生支持 `--agents auto`（自动解析当前活跃 Agent + 工程已有痕迹）与 `--agents current`。 |
 | **v1.2.0** | 2026-09-18 | 新增逆向回滚与清理子命令 eject（支持精确剥离标记块与 --dry-run）；扩充开源 Agent 生态，原生支持 Cline（.clinerules）与 Continue（.continue/prompts/project-rules.md）；detect 探测在无痕迹时默认退出码优化为 0（新增 --fail-if-empty 满足严格门禁）；validate 全面兼容纯中文项目强断言词（必须/严禁/不得/禁止）与架构理由词；inject 新增 --max-rule-len 弹性参数（默认 200，支持 0 不截断）。测试用例 61 → 68。 |

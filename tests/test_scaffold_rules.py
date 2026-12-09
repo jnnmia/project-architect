@@ -2795,6 +2795,267 @@ class TestAdversarialAuditFixes(unittest.TestCase):
         self.assertEqual(c_aud, 0, oa + ea)
 
 
+class TestDomesticAgentsAndAliases(unittest.TestCase):
+    """Coverage for domestic Chinese AI agents, friendly aliases, and Qoder frontmatter."""
+
+    def setUp(self):
+        self.test_dir = Path(tempfile.mkdtemp(prefix="proj_arch_cn_")).resolve()
+
+    def tearDown(self):
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def test_alias_map_integrity_and_resolution(self):
+        for alias, target in scaffold_rules.AGENT_ALIASES.items():
+            self.assertIn(target, scaffold_rules.AGENT_TARGET_MAP)
+            self.assertNotIn(alias, scaffold_rules.AGENT_TARGET_MAP)
+
+        selected, unknown = scaffold_rules.resolve_target_agents(
+            "workbuddy,doubao,doubao-work,qwen-go,qwengo,qwenwork,kimi",
+            self.test_dir,
+        )
+        self.assertEqual(unknown, [])
+        self.assertEqual(selected, ["codebuddy", "agents"])
+
+    def test_domestic_canonical_targets_inline_pointer_audit_eject(self):
+        domestic_targets = ("codebuddy", "qoder", "qwen", "lingma", "comate", "iflow")
+
+        # 1. Inline round-trip across all 6 domestic canonical targets
+        proj_inline = self.test_dir / "inline"
+        c_init, _o, e = QuietResult.run(
+            scaffold_rules.main, ["init", "--dir", str(proj_inline), "--name", "cn-inline"]
+        )
+        self.assertEqual(c_init, 0, e)
+
+        c_inj, _o, e = QuietResult.run(
+            scaffold_rules.main,
+            [
+                "inject",
+                "--dir", str(proj_inline),
+                "--agents", ",".join(("agents",) + domestic_targets),
+                "--strict",
+            ],
+        )
+        self.assertEqual(c_inj, 0, e)
+
+        for key in domestic_targets:
+            dest = proj_inline / scaffold_rules.AGENT_TARGET_MAP[key]
+            self.assertTrue(dest.is_file(), f"missing target file for {key}: {dest}")
+            text = dest.read_text(encoding="utf-8")
+            self.assertIn(scaffold_rules.DEFAULT_START_MARKER, text)
+            self.assertIn(scaffold_rules.DEFAULT_END_MARKER, text)
+
+        c_aud, oa, ea = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(proj_inline), "--strict"]
+        )
+        self.assertEqual(c_aud, 0, oa + ea)
+
+        c_ej, _oe, ee = QuietResult.run(
+            scaffold_rules.main,
+            ["eject", "--dir", str(proj_inline), "--agents", ",".join(domestic_targets)],
+        )
+        self.assertEqual(c_ej, 0, ee)
+        for key in domestic_targets:
+            self.assertFalse((proj_inline / scaffold_rules.AGENT_TARGET_MAP[key]).exists())
+        for pruned_dir in (".qoder", ".lingma", ".comate"):
+            self.assertFalse((proj_inline / pruned_dir).exists())
+
+        # 2. Pointer mode round-trip across all 6 domestic canonical targets
+        proj_ptr = self.test_dir / "pointer"
+        QuietResult.run(
+            scaffold_rules.main, ["init", "--dir", str(proj_ptr), "--lang", "en", "--name", "cn-ptr"]
+        )
+        c_ptr, _op, ep = QuietResult.run(
+            scaffold_rules.main,
+            [
+                "inject",
+                "--dir", str(proj_ptr),
+                "--agents", ",".join(("agents",) + domestic_targets),
+                "--mode", "pointer",
+                "--strict",
+            ],
+        )
+        self.assertEqual(c_ptr, 0, ep)
+
+        self.assertIn("[AGENTS.md](AGENTS.md)", (proj_ptr / "CODEBUDDY.md").read_text(encoding="utf-8"))
+        self.assertIn("[AGENTS.md](../../AGENTS.md)", (proj_ptr / ".qoder/rules/project-rules.md").read_text(encoding="utf-8"))
+        self.assertIn("[AGENTS.md](../../AGENTS.md)", (proj_ptr / ".comate/rules/project-rules.mdr").read_text(encoding="utf-8"))
+
+        c_aud_ptr, oap, eap = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(proj_ptr), "--strict"]
+        )
+        self.assertEqual(c_aud_ptr, 0, oap + eap)
+
+    def test_qoder_frontmatter_lifecycle_and_audit(self):
+        QuietResult.run(scaffold_rules.main, ["init", "--dir", str(self.test_dir), "--name", "qoder-fm"])
+        qoder_file = self.test_dir / ".qoder" / "rules" / "project-rules.md"
+
+        # Auto-add trigger: always_on on create
+        c_inj, _o, e = QuietResult.run(
+            scaffold_rules.main, ["inject", "--dir", str(self.test_dir), "--agents", "qoder", "--strict"]
+        )
+        self.assertEqual(c_inj, 0, e)
+        text = qoder_file.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("---\ntrigger: always_on\n---\n\n"))
+        self.assertTrue(scaffold_rules._has_valid_qoder_frontmatter(text))
+
+        # Upgrade trigger: manual while preserving extra YAML keys and user notes
+        qoder_file.write_text(
+            "---\ndescription: Keep me\ntrigger: manual\n---\n\n# User Notes\n",
+            encoding="utf-8",
+        )
+        c_aud_fail, out_fail, _ef = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(self.test_dir), "--agents", "qoder"]
+        )
+        self.assertEqual(c_aud_fail, 1)
+        self.assertIn("trigger: always_on", out_fail)
+
+        c_inj2, _o2, e2 = QuietResult.run(
+            scaffold_rules.main, ["inject", "--dir", str(self.test_dir), "--agents", "qoder", "--strict"]
+        )
+        self.assertEqual(c_inj2, 0, e2)
+        updated = qoder_file.read_text(encoding="utf-8")
+        self.assertIn("description: Keep me", updated)
+        self.assertIn("trigger: always_on", updated)
+        self.assertIn("# User Notes", updated)
+
+        c_aud_ok, out_ok, err_ok = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(self.test_dir), "--agents", "qoder", "--strict"]
+        )
+        self.assertEqual(c_aud_ok, 0, out_ok + err_ok)
+
+        # Eject with user notes keeps file; eject pure-frontmatter deletes file & prunes .qoder/
+        QuietResult.run(scaffold_rules.main, ["eject", "--dir", str(self.test_dir), "--agents", "qoder"])
+        self.assertTrue(qoder_file.is_file())
+        self.assertIn("# User Notes", qoder_file.read_text(encoding="utf-8"))
+
+        qoder_file.unlink()
+        QuietResult.run(scaffold_rules.main, ["inject", "--dir", str(self.test_dir), "--agents", "qoder"])
+        QuietResult.run(scaffold_rules.main, ["eject", "--dir", str(self.test_dir), "--agents", "qoder"])
+        self.assertFalse(qoder_file.exists())
+        self.assertFalse((self.test_dir / ".qoder").exists())
+
+    def test_aliases_work_in_inject_eject_and_active_override(self):
+        QuietResult.run(scaffold_rules.main, ["init", "--dir", str(self.test_dir), "--name", "alias-e2e"])
+
+        c_inj, _o, e = QuietResult.run(
+            scaffold_rules.main,
+            ["inject", "--dir", str(self.test_dir), "--agents", "workbuddy,doubao,qwen-go", "--strict"],
+        )
+        self.assertEqual(c_inj, 0, e)
+        self.assertTrue((self.test_dir / "CODEBUDDY.md").is_file())
+        self.assertTrue((self.test_dir / "AGENTS.md").is_file())
+        # Must not invent nonexistent files
+        self.assertFalse((self.test_dir / "WORKBUDDY.md").exists())
+        self.assertFalse((self.test_dir / "DOUBAO.md").exists())
+
+        # Explicit env overrides accept aliases and canonicalize cleanly
+        for alias, expected in (
+            ("workbuddy", "codebuddy"),
+            ("doubao", "agents"),
+            ("doubao-work", "agents"),
+            ("qwen-go", "agents"),
+            ("qwengo", "agents"),
+            ("qwenwork", "agents"),
+            ("kimi", "agents"),
+        ):
+            with self.subTest(alias=alias):
+                detected = scaffold_rules.detect_active_agents({"ACTIVE_AGENT": alias})
+                self.assertEqual(len(detected), 1)
+                self.assertEqual(detected[0][0], expected)
+                self.assertIn(alias, detected[0][1])
+
+        c_ej, _oe, ee = QuietResult.run(
+            scaffold_rules.main,
+            ["eject", "--dir", str(self.test_dir), "--agents", "workbuddy"],
+        )
+        self.assertEqual(c_ej, 0, ee)
+        self.assertFalse((self.test_dir / "CODEBUDDY.md").exists())
+
+    def test_domestic_runtime_env_terminal_process_and_disk_detection(self):
+        env_cases = (
+            ({"WORKBUDDY_AGENT": "1"}, "codebuddy"),
+            ({"CODEBUDDY_AGENT": "1"}, "codebuddy"),
+            ({"QODER_AGENT": "1"}, "qoder"),
+            ({"QWEN_CODE": "1"}, "qwen"),
+            ({"LINGMA_AGENT": "1"}, "lingma"),
+            ({"COMATE_AGENT": "1"}, "comate"),
+            ({"BAIDU_COMATE": "1"}, "comate"),
+            ({"IFLOW_CLI": "1"}, "iflow"),
+            ({"KIMI_CODE": "1"}, "agents"),
+            ({"DOUBAO_WORK": "1"}, "agents"),
+            ({"QWEN_GO": "1"}, "agents"),
+            ({"QWENWORK_AGENT": "1"}, "agents"),
+        )
+        for env_map, expected in env_cases:
+            with self.subTest(env=env_map):
+                found = [a for a, _ in scaffold_rules.detect_active_agents(env_map)]
+                self.assertEqual(found, [expected])
+
+        # Terminal and askpass IDE markers
+        for term, expected in (
+            ("qoder", "qoder"),
+            ("codebuddy", "codebuddy"),
+            ("workbuddy", "codebuddy"),
+            ("lingma", "lingma"),
+            ("comate", "comate"),
+        ):
+            with self.subTest(term=term):
+                self.assertEqual(
+                    [a for a, _ in scaffold_rules.detect_active_agents({"TERM_PROGRAM": term})],
+                    [expected],
+                )
+                self.assertEqual(
+                    [
+                        a
+                        for a, _ in scaffold_rules.detect_active_agents(
+                            {"VSCODE_GIT_ASKPASS_MAIN": f"/Applications/{term}.app/Contents/askpass.sh"}
+                        )
+                    ],
+                    [expected],
+                )
+
+        # Ancestor process names, including qwen vs qwen-go disambiguation
+        proc_cases = (
+            ("workbuddy-cli", ["codebuddy"]),
+            ("codebuddy", ["codebuddy"]),
+            ("qoder", ["qoder"]),
+            ("qwen-code", ["qwen"]),
+            ("qwen", ["qwen"]),
+            ("qwen-go", ["agents"]),
+            ("qwengo", ["agents"]),
+            ("qwenwork", ["agents"]),
+            ("lingma-helper", ["lingma"]),
+            ("comate", ["comate"]),
+            ("iflow", ["iflow"]),
+            ("kimi-cli", ["agents"]),
+            ("doubao-work", ["agents"]),
+        )
+        for proc_name, expected in proc_cases:
+            with self.subTest(proc=proc_name):
+                found = [a for a, _ in scaffold_rules.detect_active_agents({}, proc_names=["bash", proc_name])]
+                self.assertEqual(found, expected)
+
+        # On-disk signatures for domestic tools
+        sig_cases = (
+            (".workbuddy", "codebuddy"),
+            (".qoder", "qoder"),
+            (".qwen", "qwen"),
+            (".lingma", "lingma"),
+            (".comate", "comate"),
+            (".iflow", "iflow"),
+            (".kimi-code", "agents"),
+            (".doubao", "agents"),
+            (".qwenwork", "agents"),
+        )
+        for marker, expected in sig_cases:
+            with self.subTest(disk_marker=marker):
+                d = self.test_dir / f"disk_{marker.strip('.')}"
+                (d / marker).mkdir(parents=True)
+                sigs = scaffold_rules.detect_agent_signatures(d)
+                self.assertIn(expected, sigs)
+
+
 if __name__ == "__main__":
     unittest.main()
+
 

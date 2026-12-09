@@ -6,17 +6,25 @@
 
 ## 1. 助手规则文件拓扑
 
-| Agent / IDE 标识 | 规则发现路径 | 格式与 Frontmatter 特性 |
-|---|---|---|
-| **Cursor** | `.cursor/rules/project-rules.mdc` | 头部强制包含：`---\nalwaysApply: true\n---` |
-| **Claude / Claude Code** | `CLAUDE.md` | 项目根目录 Markdown |
-| **GitHub Copilot** | `.github/copilot-instructions.md` | 仓库级说明文档 |
-| **Google Gemini CLI** | `GEMINI.md` | 项目根目录 Markdown |
-| **Antigravity / Codex / 通用** | `AGENTS.md` | 跨平台标准规约，单一事实源 |
-| **Windsurf** | `.windsurf/rules/project-rules.md` | IDE 规则目录 |
-| **Trae** | `.trae/rules/project_rules.md` | IDE 规则目录 |
-| **Cline / Roo Code** | `.clinerules` | 项目根目录通用指令 |
-| **Continue** | `.continue/prompts/project-rules.md` | 提示词与规约目录 |
+| Agent / IDE 标识 | CLI Key | 规则发现路径 | 格式与 Frontmatter 特性 |
+|---|---|---|---|
+| **Antigravity / Codex / Kimi / 豆包工作 / 千问 Go / 通用** | `agents` | `AGENTS.md` | 跨平台标准规约，单一事实源（兼容别名：`kimi`、`doubao`、`doubao-work`、`qwen-go`、`qwengo`、`qwenwork`） |
+| **Claude / Claude Code** | `claude` | `CLAUDE.md` | 项目根目录 Markdown |
+| **GitHub Copilot** | `copilot` | `.github/copilot-instructions.md` | 仓库级说明文档 |
+| **Google Gemini CLI** | `gemini` | `GEMINI.md` | 项目根目录 Markdown |
+| **Cursor** | `cursor` | `.cursor/rules/project-rules.mdc` | 头部强制包含：`---\nalwaysApply: true\n---` |
+| **Windsurf** | `windsurf` | `.windsurf/rules/project-rules.md` | IDE 规则目录 |
+| **Trae** | `trae` | `.trae/rules/project_rules.md` | 字节跳动 Trae 规则目录 |
+| **Cline / Roo Code** | `cline` | `.clinerules` | 项目根目录通用指令 |
+| **Continue** | `continue` | `.continue/prompts/project-rules.md` | 提示词与规约目录 |
+| **CodeBuddy / WorkBuddy** | `codebuddy` | `CODEBUDDY.md` | 腾讯 CodeBuddy / WorkBuddy 共享项目级指令（兼容别名：`workbuddy`） |
+| **Qoder (阿里 Qoder)** | `qoder` | `.qoder/rules/project-rules.md` | 头部强制包含：`---\ntrigger: always_on\n---` |
+| **Qwen Code CLI (通义千问 Code)** | `qwen` | `QWEN.md` | 项目根目录 Markdown |
+| **通义灵码 (Tongyi Lingma)** | `lingma` | `.lingma/rules/project-rules.md` | 阿里云通义灵码规则目录 |
+| **百度文心快码 (Baidu Comate / Zulu)** | `comate` | `.comate/rules/project-rules.mdr` | Comate 专用 `.mdr` 规则文件 |
+| **iFlow CLI (心流)** | `iflow` | `IFLOW.md` | 阿里心流 CLI 项目根目录 Markdown |
+
+> **别名归一化**：传入 `--agents workbuddy` 会自动映射至官方共享文件 `CODEBUDDY.md`（`codebuddy`）；传入 `doubao`、`doubao-work`、`qwen-go`、`qwengo`、`qwenwork`、`kimi` 会自动映射至开放标准入口 `AGENTS.md`（`agents`），不捏造非官方文件名。`ACTIVE_AGENT` / `CURRENT_AGENT` / `AGENT_TOOL` 环境变量覆盖同样支持上述别名。
 
 ---
 

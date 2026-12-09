@@ -1,10 +1,10 @@
 ---
 name: project-architect
-description: "用于新项目立项、技术选型对比、存量仓库规则收敛与上下文审计。分析业务需求与非功能指标（或盘点既有工程代码与文档），确立核心工程规则（分层隔离、单测保障、依赖控制），通过 L0 路由与非侵入标记同步至 Cursor、Claude Code、GitHub Copilot、Gemini CLI 等工具。当用户需要新项目立项、技术选型权衡、存量项目补全/重构 AI 规则或防止脚手架过度设计时使用。"
+description: "用于新项目立项、技术选型对比、存量仓库规则收敛与上下文审计。分析业务需求与非功能指标（或盘点既有工程代码与文档），确立核心工程规则（分层隔离、单测保障、依赖控制），通过 L0 路由与非侵入标记同步至 Cursor、Claude Code、GitHub Copilot、Gemini CLI 及 Trae、CodeBuddy/WorkBuddy、Qoder、通义灵码、Qwen Code、百度 Comate、iFlow 等国内外工具。当用户需要新项目立项、技术选型权衡、存量项目补全/重构 AI 规则或防止脚手架过度设计时使用。"
 compatibility: "需要本地已安装 Python 3 环境（支持标准库）。"
 allowed-tools: read edit glob grep bash
 metadata:
-  version: "1.3.0"
+  version: "1.4.0"
   author: jnnmia
   agent_created: true
   tags:
@@ -81,7 +81,7 @@ metadata:
 3. **只注入已确认的**：`--agents` 只填用户确认的键（只有在用户明确同意采用 `detect` 展示的范围后，才可使用 `auto` 或 `current` 作为快捷参数；不可借此跳过确认）。用户没提到的工具，即使探测到了也不注入。
 
 > **`agents` 的例外**：`AGENTS.md` 是跨工具通用的规则入口（`init` 本身就会创建它），可视作默认随附项；
-> 其余目标（claude / copilot / gemini / cursor / windsurf / trae / cline / continue）MUST 逐个确认。
+> 其余 14 个目标（claude / copilot / gemini / cursor / windsurf / trae / cline / continue / codebuddy / qoder / qwen / lingma / comate / iflow；以及 `workbuddy`、`doubao`、`qwen-go`、`kimi` 等官方标准别名）MUST 逐个确认。
 
 > **执行位置**：以下命令一律在**本 skill 根目录**（即同时含 `scripts/` 与 `assets/templates/` 的那一层）下运行。脚本以自身位置定位模板资源，`--dir` 才指向目标工程；写死任何安装前缀（如 `skills/project-architect/...`）在不同安装方式下都会失效。
 
@@ -215,6 +215,6 @@ md2pdf/
 1. **禁止越权直接编码**：用户要求“架构设计”或“定规矩”时，严禁擅自跳过选型分析直接生成业务源码。
 2. **禁止空泛大词堆砌**：禁止在底线规则中出现“性能极致”、“代码优雅”、“易于扩展”等不可量化、不可断言的形容词。
 3. **禁止全量文件覆盖**：更新规则时必须定位成对标记（`<!-- RULES START/END -->`），严禁冲掉开发者在上下文文件顶部写下的个人私有指令。
-4. **禁止未经确认的全量注入**：不得在未问清用户实际使用哪些 AI 工具的情况下执行 `inject`，也不得把 `--agents` 填成支持的全部 9 项（或未经确认擅自传入 `--agents auto`）。用户没提到的工具，一个都不许写进他的仓库。
+4. **禁止未经确认的全量注入**：不得在未问清用户实际使用哪些 AI 工具的情况下执行 `inject`，也不得把 `--agents` 填成支持的全部 15 项（或未经确认擅自传入 `--agents auto`）。用户没提到的工具，一个都不许写进他的仓库。
 5. **禁止微服务过度设计**：对于初期工具或团队规模未达到拆分标准的工程，禁止推荐分布式、消息队列或多仓设计。
 6. **禁止盲目脚手架与强行覆盖**：不得为 1~2 个文件的一次性脚本强行生成全套 `.specify/` 模板；接入存量仓库时，严禁把未落地的 `ghost` 愿景写入宪法，也严禁在未经 `inventory` 盘点与用户确认前覆盖或删除既有规则文件。

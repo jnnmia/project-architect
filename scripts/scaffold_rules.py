@@ -225,6 +225,24 @@ AGENT_TARGET_MAP: dict[str, str] = {
     "trae": ".trae/rules/project_rules.md",
     "cline": ".clinerules",
     "continue": ".continue/prompts/project-rules.md",
+    "codebuddy": "CODEBUDDY.md",
+    "qoder": ".qoder/rules/project-rules.md",
+    "qwen": "QWEN.md",
+    "lingma": ".lingma/rules/project-rules.md",
+    "comate": ".comate/rules/project-rules.mdr",
+    "iflow": "IFLOW.md",
+}
+
+# Friendly aliases for agents that share an official project instruction file
+# (e.g. WorkBuddy shares CODEBUDDY.md; Doubao Work, QwenWork/Qwen Go, and Kimi Code CLI use AGENTS.md).
+AGENT_ALIASES: dict[str, str] = {
+    "workbuddy": "codebuddy",
+    "doubao": "agents",
+    "doubao-work": "agents",
+    "qwen-go": "agents",
+    "qwengo": "agents",
+    "qwenwork": "agents",
+    "kimi": "agents",
 }
 
 # On-disk evidence that a project actually uses a given tool. Used only by
@@ -232,7 +250,7 @@ AGENT_TARGET_MAP: dict[str, str] = {
 # question to the user, never a substitute for their consent. Most specific
 # signatures come first so the reported evidence is the most telling one.
 AGENT_SIGNATURES: dict[str, tuple[str, ...]] = {
-    "agents": ("AGENTS.md",),
+    "agents": ("AGENTS.md", ".kimi-code", ".doubao", ".qwenwork"),
     "claude": ("CLAUDE.md", ".claude"),
     "copilot": (".github/copilot-instructions.md",),
     "gemini": ("GEMINI.md", ".gemini"),
@@ -241,16 +259,26 @@ AGENT_SIGNATURES: dict[str, tuple[str, ...]] = {
     "trae": (".trae",),
     "cline": (".clinerules", ".cline"),
     "continue": (".continue",),
+    "codebuddy": ("CODEBUDDY.md", ".codebuddy", ".workbuddy"),
+    "qoder": (".qoder/rules/project-rules.md", ".qoder/rules", ".qoder"),
+    "qwen": ("QWEN.md", ".qwen"),
+    "lingma": (".lingma/rules", ".lingma"),
+    "comate": (".comate/rules", ".comate"),
+    "iflow": ("IFLOW.md", ".iflow"),
 }
 
 FILE_ONLY_SIGNATURES: frozenset[str] = frozenset({
     "AGENTS.md",
     "CLAUDE.md",
     "GEMINI.md",
+    "CODEBUDDY.md",
+    "QWEN.md",
+    "IFLOW.md",
     ".clinerules",
     ".github/copilot-instructions.md",
     ".cursor/rules/project-rules.mdc",
     ".cursorrules",
+    ".qoder/rules/project-rules.md",
 })
 
 # Environment variable indicators for active runtime agents.
@@ -259,8 +287,27 @@ FILE_ONLY_SIGNATURES: frozenset[str] = frozenset({
 ACTIVE_AGENT_INDICATORS: dict[str, tuple[str, ...]] = {
     "agents": (
         "ANTIGRAVITY_AGENT",
+        "ANTIGRAVITY_CLI",
+        "ANTIGRAVITY_SESSION",
+        "ANTIGRAVITY_TRACE_ID",
         "ANTIGRAVITY_APP_DATA_DIR",
         "ANTIGRAVITY_PROJECT_ID",
+        "CODEX_SANDBOX",
+        "CODEX_THREAD_ID",
+        "CODEX_CLI",
+        "CODEX_CI",
+        "OPENAI_CODEX",
+        "KIMI_CODE",
+        "KIMI_CODE_HOME",
+        "KIMI_CLI",
+        "DOUBAO_WORK",
+        "DOUBAO_AGENT",
+        "DOUBAO_WORK_SESSION_ID",
+        "QWEN_GO",
+        "QWENGO_AGENT",
+        "QWENWORK_AGENT",
+        "QWENWORK_SESSION_ID",
+        "QWENWORK_HOME",
     ),
     "claude": (
         "CLAUDE_CODE",
@@ -269,6 +316,8 @@ ACTIVE_AGENT_INDICATORS: dict[str, tuple[str, ...]] = {
         "CLAUDE_SHELL",
         "CLAUDE_ENTRYPOINT",
         "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_CODE_SESSION_ID",
+        "ANTHROPIC_CLAUDE_CODE",
     ),
     "cursor": (
         "CURSOR_AGENT",
@@ -279,8 +328,10 @@ ACTIVE_AGENT_INDICATORS: dict[str, tuple[str, ...]] = {
     ),
     "gemini": (
         "GEMINI_CLI",
+        "GEMINI_CODE_ASSIST",
         "GEMINI_PROJECT_DIR",
         "GEMINI_SYSTEM_MD",
+        "GOOGLE_GEMINI_CLI",
     ),
     "windsurf": (
         "WINDSURF_AGENT",
@@ -304,11 +355,55 @@ ACTIVE_AGENT_INDICATORS: dict[str, tuple[str, ...]] = {
         "GITHUB_COPILOT",
         "COPILOT_AGENT",
         "GH_COPILOT",
+        "GITHUB_COPILOT_CLI",
+        "COPILOT_CLI",
+    ),
+    "codebuddy": (
+        "CODEBUDDY_AGENT",
+        "CODEBUDDY_CODE",
+        "CODEBUDDY_CLI",
+        "CODEBUDDY_SESSION_ID",
+        "CODEBUDDY_VERSION",
+        "WORKBUDDY_AGENT",
+        "WORKBUDDY_SESSION_ID",
+        "WORKBUDDY_VERSION",
+        "WORKBUDDY_CLI",
+    ),
+    "qoder": (
+        "QODER_AGENT",
+        "QODER_CLI",
+        "QODER_VERSION",
+        "QODER_SESSION_ID",
+    ),
+    "qwen": (
+        "QWEN_CODE",
+        "QWEN_CODE_CLI",
+        "QWEN_CLI",
+        "QWEN_CODE_SESSION_ID",
+    ),
+    "lingma": (
+        "LINGMA_AGENT",
+        "LINGMA_IDE",
+        "LINGMA_VERSION",
+        "LINGMA_SESSION_ID",
+    ),
+    "comate": (
+        "COMATE_AGENT",
+        "COMATE_IDE",
+        "COMATE_VERSION",
+        "COMATE_SESSION_ID",
+        "BAIDU_COMATE",
+    ),
+    "iflow": (
+        "IFLOW_CLI",
+        "IFLOW_AGENT",
+        "IFLOW_SESSION_ID",
+        "IFLOW_HOME",
     ),
 }
 
 ACTIVE_AGENT_PROCESS_PATTERNS: dict[str, re.Pattern[str]] = {
-    "agents": re.compile(r"^antigravity(?:$|[-_.\s])"),
+    "agents": re.compile(r"^(?:antigravity|codex|kimi|doubao|qwen-go|qwengo|qwenwork|qianwen)(?:$|[-_.\s])"),
     "claude": re.compile(r"^claude(?:$|[-_.\s])"),
     "cursor": re.compile(r"^cursor(?:$|[-_.\s])"),
     "gemini": re.compile(r"^gemini(?:$|[-_.\s])"),
@@ -316,6 +411,23 @@ ACTIVE_AGENT_PROCESS_PATTERNS: dict[str, re.Pattern[str]] = {
     "trae": re.compile(r"^trae(?:$|[-_.\s])"),
     "cline": re.compile(r"^cline(?:$|[-_.\s])"),
     "copilot": re.compile(r"^copilot(?:$|[-_.\s])"),
+    "codebuddy": re.compile(r"^(?:codebuddy|workbuddy)(?:$|[-_.\s])"),
+    "qoder": re.compile(r"^qoder(?:$|[-_.\s])"),
+    "qwen": re.compile(r"^qwen(?!-go(?:$|[-_.\s]))(?:$|[-_.\s])"),
+    "lingma": re.compile(r"^lingma(?:$|[-_.\s])"),
+    "comate": re.compile(r"^comate(?:$|[-_.\s])"),
+    "iflow": re.compile(r"^iflow(?:$|[-_.\s])"),
+}
+
+IDE_TERMINAL_TARGET_MAP: dict[str, str] = {
+    "cursor": "cursor",
+    "windsurf": "windsurf",
+    "trae": "trae",
+    "qoder": "qoder",
+    "codebuddy": "codebuddy",
+    "workbuddy": "codebuddy",
+    "lingma": "lingma",
+    "comate": "comate",
 }
 
 
@@ -361,6 +473,17 @@ def _detect_ancestor_process_names(max_depth: int = 8) -> list[str]:
     return names
 
 
+def _askpass_matches_ide(lowered: str, ide: str) -> bool:
+    """Return True if an askpass env string points to an IDE binary/installation rather than a username."""
+    escaped = re.escape(ide)
+    pattern = (
+        rf"(?:^|[/\\\s-])(?:\.{escaped}(?:-server)?\b|{escaped}\.app\b|{escaped}\.exe\b|{escaped}-helper\b)"
+        rf"|[/\\](?:applications|programs|opt|bin)[/\\]{escaped}[/\\\s.-]"
+        rf"|[/\\]{escaped}[/\\][^/\\]*askpass"
+    )
+    return bool(re.search(pattern, lowered))
+
+
 def detect_active_agents(
     env: Mapping[str, str] | None = None,
     *,
@@ -383,8 +506,10 @@ def detect_active_agents(
         val = env_map.get(var, "").strip().lower()
         if val == "none":
             return []
-        if val in AGENT_TARGET_MAP:
-            return [(val, f"explicit override via env '{var}'")]
+        canonical = AGENT_ALIASES.get(val, val)
+        if canonical in AGENT_TARGET_MAP:
+            suffix = f" (alias '{val}')" if canonical != val else ""
+            return [(canonical, f"explicit override via env '{var}'{suffix}")]
 
     results: list[tuple[str, str]] = []
     seen: set[str] = set()
@@ -405,14 +530,17 @@ def detect_active_agents(
     for var in ("TERMINAL_EMULATOR", "TERM_PROGRAM"):
         raw_val = env_map.get(var, "").strip()
         lowered = raw_val.lower()
-        if lowered in ("cursor", "windsurf", "trae"):
-            _add(lowered, f"terminal emulator '{raw_val}'")
+        target_agent = IDE_TERMINAL_TARGET_MAP.get(lowered)
+        if target_agent:
+            _add(target_agent, f"terminal emulator '{raw_val}'")
 
     for var in ("VSCODE_GIT_ASKPASS_EXTRA_ARGS", "VSCODE_GIT_ASKPASS_MAIN"):
         lowered = env_map.get(var, "").lower()
-        for ide in ("cursor", "windsurf", "trae"):
-            if re.search(rf"(?:^|[/\\\s-])\.?{ide}(?:[-.\s/\\]|$)", lowered):
-                _add(ide, f"IDE marker '{var}' containing '{ide}'")
+        if not lowered:
+            continue
+        for ide, target_agent in IDE_TERMINAL_TARGET_MAP.items():
+            if _askpass_matches_ide(lowered, ide):
+                _add(target_agent, f"IDE marker '{var}' containing '{ide}'")
 
     # 4. Ancestor process inspection (Linux /proc)
     candidate_procs = (
@@ -488,12 +616,73 @@ def _ensure_mdc_frontmatter(content: str) -> str:
     return f"{leading}{opening}{fm_text}{closing}{sep}{rest}"
 
 
+def _ensure_qoder_frontmatter(content: str) -> str:
+    """Ensure Qoder .qoder/rules/*.md files have trigger: always_on in YAML frontmatter."""
+    leading_ws = len(content) - len(content.lstrip())
+    leading = content[:leading_ws]
+    stripped = content[leading_ws:]
+
+    if not stripped.startswith("---"):
+        return "---\ntrigger: always_on\n---\n\n" + content
+
+    match = re.match(
+        r"^(---[ \t]*\r?\n)(.*?)(\r?\n---[ \t]*)(\r?\n|$)(.*)",
+        stripped,
+        re.DOTALL,
+    )
+    if not match:
+        return "---\ntrigger: always_on\n---\n\n" + content
+
+    opening, fm_text, closing, sep, rest = match.groups()
+    newline = "\r\n" if "\r\n" in opening else "\n"
+
+    if re.search(r"(?m)^[ \t]*trigger[ \t]*:[ \t]*always_on[ \t]*(?:#.*)?$", fm_text):
+        return content
+
+    if re.search(r"(?m)^[ \t]*trigger[ \t]*:", fm_text):
+        fm_text = re.sub(
+            r"(?m)^([ \t]*)trigger[ \t]*:.*?([ \t]*(?:#.*)?)$",
+            r"\1trigger: always_on\2",
+            fm_text,
+            count=1,
+        )
+    elif fm_text.strip():
+        fm_text = fm_text + newline + "trigger: always_on"
+    else:
+        fm_text = "trigger: always_on"
+
+    return f"{leading}{opening}{fm_text}{closing}{sep}{rest}"
+
+
+def _has_valid_qoder_frontmatter(text: str) -> bool:
+    """Return True if a Qoder rule file starts with YAML frontmatter enabling always-on loading."""
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return False
+    for i in range(1, len(lines)):
+        if lines[i].strip() == "---":
+            for fm_line in lines[1:i]:
+                m_tr = re.match(r"^\s*trigger\s*:(.*)$", fm_line)
+                if m_tr:
+                    val = m_tr.group(1).strip().split("#", 1)[0].strip().strip("\"'").lower()
+                    if val == "always_on":
+                        return True
+                m_aa = re.match(r"^\s*alwaysApply\s*:(.*)$", fm_line)
+                if m_aa:
+                    val = m_aa.group(1).strip().split("#", 1)[0].strip().strip("\"'").lower()
+                    if val == "true":
+                        return True
+            return False
+    return False
+
+
 def _plan_marker_section(
     file_path: Path,
     start_marker: str,
     end_marker: str,
     section_content: str,
     is_mdc: bool = False,
+    is_qoder: bool = False,
 ) -> tuple[str, str]:
     """Compute (action, new_content) without touching the filesystem.
 
@@ -570,6 +759,8 @@ def _plan_marker_section(
 
     if is_mdc:
         new_content = _ensure_mdc_frontmatter(new_content)
+    elif is_qoder:
+        new_content = _ensure_qoder_frontmatter(new_content)
 
     return action, new_content
 
@@ -580,10 +771,11 @@ def _upsert_marker_section(
     end_marker: str,
     section_content: str,
     is_mdc: bool = False,
+    is_qoder: bool = False,
 ) -> str:
     """Insert or replace the content between markers. Returns the action taken."""
     action, new_content = _plan_marker_section(
-        file_path, start_marker, end_marker, section_content, is_mdc
+        file_path, start_marker, end_marker, section_content, is_mdc, is_qoder
     )
     write_text(file_path, new_content)
     return action
@@ -594,6 +786,7 @@ def _plan_eject_marker_section(
     start_marker: str,
     end_marker: str,
     is_mdc: bool = False,
+    is_qoder: bool = False,
 ) -> tuple[str, str, bool]:
     """Compute (action, new_content, should_delete) for ejecting a marker block.
 
@@ -645,6 +838,14 @@ def _plan_eject_marker_section(
     if is_mdc:
         fm_match = re.match(
             r"^---[ \t]*\r?\n[ \t]*alwaysApply[ \t]*:[ \t]*true[ \t]*(?:#.*)?\r?\n---[ \t]*$",
+            stripped_residual,
+        )
+        if fm_match or not stripped_residual:
+            return "delete", "", True
+
+    if is_qoder:
+        fm_match = re.match(
+            r"^---[ \t]*\r?\n[ \t]*(?:trigger[ \t]*:[ \t]*always_on|alwaysApply[ \t]*:[ \t]*true)[ \t]*(?:#.*)?\r?\n---[ \t]*$",
             stripped_residual,
         )
         if fm_match or not stripped_residual:
@@ -1086,7 +1287,10 @@ def resolve_target_agents(
 
     Returns (selected_agents, unknown_agents).
     """
-    raw_keys = [a.strip().lower() for a in agents_arg.split(",") if a.strip()]
+    raw_keys = [
+        AGENT_ALIASES.get(tok, tok)
+        for tok in (a.strip().lower() for a in agents_arg.split(",") if a.strip())
+    ]
     has_auto = "auto" in raw_keys
     has_current = "current" in raw_keys
 
@@ -1298,6 +1502,7 @@ def cmd_inject(args: argparse.Namespace) -> int:
         if dest_file.is_dir():
             raise RuleIOError(f"Cannot write {dest_file}: it is a directory, not a file.")
         is_mdc = rel_path.endswith(".mdc")
+        is_qoder = agent == "qoder"
         block_content = (
             summary_content
             if (mode == "inline" or agent == "agents")
@@ -1313,6 +1518,7 @@ def cmd_inject(args: argparse.Namespace) -> int:
                 DEFAULT_END_MARKER,
                 block_content,
                 is_mdc,
+                is_qoder,
             )
             before = dest_file.stat().st_size if dest_file.is_file() else 0
             after = len(planned.encode("utf-8"))
@@ -1327,6 +1533,7 @@ def cmd_inject(args: argparse.Namespace) -> int:
                 DEFAULT_END_MARKER,
                 block_content,
                 is_mdc,
+                is_qoder,
             )
             print(f"[{'CREATED' if action == 'create' else 'UPDATED'}] agent context: {dest_file}")
         injected_count += 1
@@ -1452,6 +1659,7 @@ def cmd_eject(args: argparse.Namespace) -> int:
         rel_path = AGENT_TARGET_MAP[agent]
         dest_file = resolve_within(target_dir, rel_path, "--agents")
         is_mdc = rel_path.endswith(".mdc")
+        is_qoder = agent == "qoder"
 
         if dest_file.is_dir():
             raise RuleIOError(f"Cannot eject {dest_file}: it is a directory, not a file.")
@@ -1465,6 +1673,7 @@ def cmd_eject(args: argparse.Namespace) -> int:
             DEFAULT_START_MARKER,
             DEFAULT_END_MARKER,
             is_mdc,
+            is_qoder,
         )
 
         if action == "skip":
@@ -1777,6 +1986,10 @@ def cmd_audit(args: argparse.Namespace) -> int:
     for agent, rel_path, file_path in target_entries:
         text = read_text(file_path)
         errors.extend(_check_context_links(file_path, text, target_dir))
+        if agent == "qoder" and not _has_valid_qoder_frontmatter(text):
+            errors.append(
+                f"{rel_path}: missing valid YAML frontmatter with 'trigger: always_on'; re-run inject."
+            )
 
         marker_state, actual_block = _extract_marker_block(text)
         if marker_state == "corrupted":
@@ -2242,7 +2455,8 @@ def main(argv: list[str] | None = None) -> int:
         "--agents",
         required=True,
         help="Comma-separated agent keys to inject into: "
-             f"{', '.join(AGENT_TARGET_MAP)}, or 'auto' / 'current'. "
+             f"{', '.join(AGENT_TARGET_MAP)} "
+             f"(aliases: {', '.join(AGENT_ALIASES)}), or 'auto' / 'current'. "
              "'auto' binds 'agents' + active runtime agent(s) + on-disk detected tools, "
              "and 'current' binds 'agents' + active runtime agent(s); use either shortcut "
              "only after confirming the detected scope with the user. "
@@ -2290,7 +2504,8 @@ def main(argv: list[str] | None = None) -> int:
         "--agents",
         required=True,
         help="Comma-separated agent keys to eject rules from: "
-             f"{', '.join(AGENT_TARGET_MAP)}, or 'auto' / 'current'. "
+             f"{', '.join(AGENT_TARGET_MAP)} "
+             f"(aliases: {', '.join(AGENT_ALIASES)}), or 'auto' / 'current'. "
              "'current' targets only the active runtime agent(s) without implicitly "
              "including 'agents'; 'auto' targets active runtime agent(s) + on-disk detected tools.",
     )
