@@ -126,6 +126,45 @@ def write_text(destination: Path, text: str) -> None:
         raise RuleIOError(f"Cannot write {destination}: {exc}") from exc
 
 
+def _chase_symlinks(path: Path) -> Path:
+    """Resolve symlink chains including dangling targets (fixes Windows Python 3.9 Path.resolve)."""
+    curr = Path(path.anchor) if path.anchor else Path(".")
+    pending = list(path.parts[1:] if path.anchor else path.parts)
+    hops = 0
+    while pending:
+        part = pending.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            curr = curr.parent
+            continue
+        nxt = curr / part
+        if _is_symlink_or_junction(nxt):
+            hops += 1
+            if hops > 40:
+                raise RuleIOError(f"Cannot resolve path {path}: symlink loop detected.")
+            try:
+                raw_target = os.readlink(nxt)
+            except OSError as exc:
+                raise RuleIOError(f"Cannot read symlink {nxt}: {exc}") from exc
+            if raw_target.startswith("\\\\?\\UNC\\"):
+                raw_target = "\\\\" + raw_target[8:]
+            elif raw_target.startswith("\\\\?\\"):
+                raw_target = raw_target[4:]
+            target_path = Path(raw_target)
+            if target_path.anchor:
+                if target_path.drive or not curr.drive:
+                    curr = Path(target_path.anchor)
+                else:
+                    curr = Path(curr.drive + target_path.anchor)
+                pending = list(target_path.parts[1:]) + pending
+            else:
+                pending = list(target_path.parts) + pending
+        else:
+            curr = nxt
+    return _safe_resolve(curr)
+
+
 def resolve_within(root: Path, relative: str, flag: str) -> Path:
     """Resolve a project-relative path, refusing anything that escapes root.
 
@@ -166,7 +205,7 @@ def resolve_within(root: Path, relative: str, flag: str) -> Path:
     if not has_symlink:
         return joined
 
-    resolved = _safe_resolve(joined)
+    resolved = _chase_symlinks(joined)
     try:
         resolved.relative_to(root)
     except ValueError:

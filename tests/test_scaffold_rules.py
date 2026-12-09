@@ -2264,22 +2264,14 @@ class TestAdversarialAuditFixes(unittest.TestCase):
         )
         self.assertEqual(c_inj, 2)
         self.assertFalse((self.test_dir / "outside_secret.txt").exists())
-        self.assertTrue(
-            "outside" in e_inj
-            or (sys.platform == "win32" and sys.version_info < (3, 10) and "Cannot resolve path" in e_inj),
-            e_inj,
-        )
+        self.assertIn("outside", e_inj)
 
         # 3. audit must reject broken escaping symlink even with implicit --agents None
         c_aud, _o3, e_aud = QuietResult.run(
             scaffold_rules.main, ["audit", "--dir", str(proj)]
         )
         self.assertEqual(c_aud, 2)
-        self.assertTrue(
-            "outside" in e_aud
-            or (sys.platform == "win32" and sys.version_info < (3, 10) and "Cannot resolve path" in e_aud),
-            e_aud,
-        )
+        self.assertIn("outside", e_aud)
 
         # 4. eject and inventory must reject escaping existing symlink
         (proj / "GEMINI.md").unlink()
