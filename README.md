@@ -397,6 +397,7 @@ pytest -v
 
 | 版本 | 发布日期 | 变更说明 |
 |---|---|---|
+| **v1.3.0** | 2026-12-09 | 引入 L0 路由入口模板（`AGENTS.md`）与双语初始化（`init --lang zh/en`）；新增 `--mode pointer` 单点同步、`audit` 只读上下文审计（断链、标记完整性、同步漂移、体积预算）与 `inventory` 存量盘点（`greenfield` / `lightweight` / `brownfield` 与 `live / leftover / ghost` 收敛指南）；全面加固符号链接隔离、损坏标记归一化、Markdown 链接解析与 I/O 退出码契约；移除冗余 `README.zh-CN.md`，同步 `examples/minimal-cli`，要求 Python 3.9+。测试用例 83 -> 133。 |
 | **v1.2.1** | 2026-10-15 | 支持自动识别当前正在使用的 Agent 工具（检测 `CLAUDE_CODE`、`CURSOR_AGENT`、`ANTIGRAVITY_AGENT`、`GEMINI_CLI`、`WINDSURF_AGENT`、`TRAE_AGENT` 等环境变量与运行时特征）；`detect` 增加 `--active-only` 查询标志；`inject` / `eject` 原生支持 `--agents auto`（自动解析当前活跃 Agent + 工程已有痕迹）与 `--agents current`。 |
 | **v1.2.0** | 2026-09-18 | 新增逆向回滚与清理子命令 eject（支持精确剥离标记块与 --dry-run）；扩充开源 Agent 生态，原生支持 Cline（.clinerules）与 Continue（.continue/prompts/project-rules.md）；detect 探测在无痕迹时默认退出码优化为 0（新增 --fail-if-empty 满足严格门禁）；validate 全面兼容纯中文项目强断言词（必须/严禁/不得/禁止）与架构理由词；inject 新增 --max-rule-len 弹性参数（默认 200，支持 0 不截断）。测试用例 61 → 68。 |
 | **v1.1.0** | 2026-09-18 | 新增只读 `detect` 子命令与 `--dry-run` 注入预览；`inject` 的 `--agents` 改为必填，不再有隐式默认值，杜绝向未使用的工具写入规则文件。修复跨平台产出一致性（UTF-8/LF，Windows 与 Linux 字节一致）、堵住 `--constitution-path` 逃出项目根目录、支持以二级标题编写的宪法解析。不再声明 `pip install` 为受支持的安装渠道。测试用例 13 → 61。 |
