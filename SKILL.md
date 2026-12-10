@@ -1,10 +1,10 @@
 ---
 name: project-architect
 description: "用于新项目立项、技术选型对比、存量仓库规则收敛与上下文审计。分析业务需求与非功能指标（或盘点既有工程代码与文档），确立核心工程规则（分层隔离、单测保障、依赖控制），通过 L0 路由与非侵入标记同步至 Cursor、Claude Code、GitHub Copilot、Gemini CLI 及 Trae、CodeBuddy/WorkBuddy、Qoder、通义灵码、Qwen Code、百度 Comate、iFlow 等国内外工具。当用户需要新项目立项、技术选型权衡、存量项目补全/重构 AI 规则或防止脚手架过度设计时使用。"
-compatibility: "需要本地已安装 Python 3 环境（支持标准库）。"
+compatibility: "需要本地已安装 Python 3.9+ 环境（仅使用标准库）。"
 allowed-tools: read edit glob grep bash
 metadata:
-  version: "1.4.0"
+  version: "1.4.1"
   author: jnnmia
   agent_created: true
   tags:
@@ -80,13 +80,14 @@ metadata:
    - 探测为空且未检测到活跃环境标志时**更要问**。
 3. **只注入已确认的**：`--agents` 只填用户确认的键（只有在用户明确同意采用 `detect` 展示的范围后，才可使用 `auto` 或 `current` 作为快捷参数；不可借此跳过确认）。用户没提到的工具，即使探测到了也不注入。
 
-> **`agents` 的例外**：`AGENTS.md` 是跨工具通用的规则入口（`init` 本身就会创建它），可视作默认随附项；
-> 其余 14 个目标（claude / copilot / gemini / cursor / windsurf / trae / cline / continue / codebuddy / qoder / qwen / lingma / comate / iflow；以及 `workbuddy`、`doubao`、`qwen-go`、`kimi` 等官方标准别名）MUST 逐个确认。
+> **`agents` 的例外与 7 个官方标准别名**：`AGENTS.md` 是跨工具通用的规则入口（`init` 本身就会创建它），可视作默认随附项；
+> 其余 14 个标准目标（`claude` / `copilot` / `gemini` / `cursor` / `windsurf` / `trae` / `cline` / `continue` / `codebuddy` / `qoder` / `qwen` / `lingma` / `comate` / `iflow`）MUST 逐个确认。
+> 另外支持 7 个官方规范别名（`workbuddy` -> `codebuddy`；`doubao`、`doubao-work`、`qwen-go`、`qwengo`、`qwenwork`、`kimi` -> `agents`），均归一化至对应官方文件且同样需经用户确认。
 
 > **执行位置**：以下命令一律在**本 skill 根目录**（即同时含 `scripts/` 与 `assets/templates/` 的那一层）下运行。脚本以自身位置定位模板资源，`--dir` 才指向目标工程；写死任何安装前缀（如 `skills/project-architect/...`）在不同安装方式下都会失效。
 
 ```bash
-# 0. 只读盘点工程规模与既有上下文（存量项目优先运行；detect 识别当前运行环境与工具痕迹）
+# 0. 只读盘点工程规模与既有上下文（要求 --dir 已存在，否则返回退出码 2；新目录可先 mkdir 或直接执行 init）
 python scripts/scaffold_rules.py inventory \
   --dir <项目路径>
 python scripts/scaffold_rules.py detect \
@@ -122,6 +123,8 @@ python scripts/scaffold_rules.py eject \
 > - `inline`（默认）：在每个确认的目标文件内完整写入规则摘要，适合独立运行单工具。
 > - `pointer`（推荐多工具协作）：仅在根目录 `AGENTS.md`（L0 路由入口）写入完整摘要；其余目标只写入轻量指针（`CLAUDE.md` 写 `@AGENTS.md`、`GEMINI.md` 写 `@./AGENTS.md`，其他工具写相对链接），避免多份副本随宪法修订而漂移。使用 `--mode pointer` 时，MUST 将 `agents` 包含在 `--agents` 中（或项目根目录已存在带成对标记的 `AGENTS.md`）；若缺失或未纳管，`--strict` 下将直接中止（退出码 `1`）。
 
+> **`--agents current` 在不同子命令中的行为差异**：`inject --agents current` 会绑定 `agents` + 当前活跃运行时 Agent（保障 `AGENTS.md` 同步）；而 `eject --agents current` 与 `audit --agents current` 仅作用于当前活跃运行时 Agent，不会隐式包含 `agents`，防止误删跨工具共用入口 `AGENTS.md`。
+
 > **`inject` 会改写用户仓库里已存在的文件**，因此先跑 `--dry-run` 是默认动作，不是可选项：
 > 它会列出每个目标文件是新建还是更新、以及字节增量，且**一个字节都不写**。
 > 预览与写入走同一段代码，所以预览不会和实际结果不一致。回滚方式：执行 `eject` 或删掉 `<!-- RULES START/END -->` 之间的整段即可。
@@ -136,8 +139,8 @@ python scripts/scaffold_rules.py eject \
 | 码 | 含义 |
 |---|---|
 | `0` | 成功（包含 `detect`、`inventory` 探测完成，即使痕迹为空也默认返回 0） |
-| `1` | 规则层失败：校验不通过、`audit` 发现断链/漂移/标记损坏/空 `--agents`（或 `--strict` 下触发上下文体积、缺失目标或 0 原则告警）、`inject --strict` 下未提取到任何原则或 `--mode pointer` 缺少已纳管的 `AGENTS.md`、`--agents` 中出现无法识别的键、`detect --fail-if-empty` 未发现痕迹（或附带 `--active-only` 时未检测到活跃 Agent） |
-| `2` | I/O 或参数失败：目标 `--dir` 不存在或为普通文件、宪法/目标文件不可读或不可写（含路径为目录、非 UTF-8 编码）、模板资源缺失、`--constitution-path` 或符号链接逃出项目根目录、缺少必填 `--agents` 或数值参数为负 |
+| `1` | 规则层失败：校验不通过、`audit` 发现断链/漂移/标记损坏/Cursor `.mdc` 缺少 `alwaysApply: true`/Qoder 缺少 `trigger: always_on`/空 `--agents`（或 `--strict` 下触发上下文体积、缺失目标或 0 原则告警）、`inject --strict` 下未提取到任何原则或 `--mode pointer` 缺少已纳管的 `AGENTS.md`、`--agents` 中出现无法识别的键（原子拒绝、不写任何文件）、`detect --fail-if-empty` 未发现任何落盘痕迹且未检测到活跃 Agent（或附带 `--active-only` 时未检测到活跃 Agent） |
+| `2` | I/O 或参数失败：目标 `--dir` 不存在或为普通文件、宪法/目标文件不可读或不可写（含路径为目录、非 UTF-8 编码、权限不足）、模板资源缺失、`--constitution-path` 或符号链接逃出项目根目录（含空字节或 Windows 盘符路径）、缺少必填 `--agents` 或数值参数为负 |
 
 
 > **`--constitution-path` 被强制限制在项目根目录内**：绝对路径与含 `..` 的路径一律拒绝。

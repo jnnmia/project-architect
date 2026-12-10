@@ -77,7 +77,7 @@ Project Architect 将技术选型与架构原则沉淀为结构化的核心规�
 | **百度文心快码 (Comate / Zulu)** | `comate` | `.comate/rules/project-rules.mdr` | 标记包裹，适配百度 Comate `.mdr` 规则文件 |
 | **iFlow CLI (心流)** | `iflow` | `IFLOW.md` | 标记包裹，适配阿里心流 CLI 根目录规约 |
 
-> **别名与零污染原则**：对遵循 `CODEBUDDY.md` 或 `AGENTS.md` 开放标准的客户端（WorkBuddy、豆包工作、千问 Go / QwenWork、Kimi Code CLI），可直接传入对应别名（如 `--agents workbuddy` 或 `--agents doubao`），脚手架会自动归一化至官方规范文件，避免捏造非标准文件名。
+> **别名、显式覆盖与零污染原则**：对遵循 `CODEBUDDY.md` 或 `AGENTS.md` 开放标准的客户端（WorkBuddy、豆包工作、千问 Go / QwenWork、Kimi Code CLI），可直接传入对应别名（如 `--agents workbuddy` 或 `--agents doubao`），脚手架会自动归一化至官方规范文件，避免捏造非标准文件名。运行时自动探测同时支持 `ACTIVE_AGENT` / `CURRENT_AGENT` / `AGENT_TOOL` 环境变量显式覆盖（同样接受上述别名）。
 
 ### 只注入你在用的工具
 
@@ -307,8 +307,8 @@ python scripts/scaffold_rules.py eject \
 | 码 | 含义 |
 |---|---|
 | `0` | 成功（含 `detect`、`inventory` 探测为空时的默认返回） |
-| `1` | 规则层失败：校验不通过、`audit` 发现断链/漂移/标记损坏/空 `--agents`（或 `--strict` 下触发体积、缺失目标或 0 原则告警）、`inject --strict` 下未提取到任何原则或 `--mode pointer` 缺少已纳管的 `AGENTS.md`、`--agents` 中出现无法识别的键、`detect --fail-if-empty` 未发现工具痕迹（或附带 `--active-only` 时未检测到活跃 Agent） |
-| `2` | I/O 或参数失败：目标 `--dir` 不存在或为普通文件、宪法/目标文件不可读或不可写（含路径为目录、非 UTF-8）、模板资源缺失、`--constitution-path` 或符号链接逃出项目根目录、缺少必填 `--agents` 或数值参数为负 |
+| `1` | 规则层失败：校验不通过、`audit` 发现断链/漂移/标记损坏/Cursor `.mdc` 缺少 `alwaysApply: true`/Qoder 缺少 `trigger: always_on`/空 `--agents`（或 `--strict` 下触发体积、缺失目标或 0 原则告警）、`inject --strict` 下未提取到任何原则或 `--mode pointer` 缺少已纳管的 `AGENTS.md`、`--agents` 中出现无法识别的键（原子拒绝、不写任何文件）、`detect --fail-if-empty` 未发现任何落盘痕迹且未检测到活跃 Agent（或附带 `--active-only` 时未检测到活跃 Agent） |
+| `2` | I/O 或参数失败：目标 `--dir` 不存在或为普通文件、宪法/目标文件不可读或不可写（含路径为目录、非 UTF-8、权限不足）、模板资源缺失、`--constitution-path` 或符号链接逃出项目根目录（含空字节或 Windows 盘符路径）、缺少必填 `--agents` 或数值参数为负 |
 
 所有生成文件统一为 **UTF-8 无 BOM + LF 换行**，同一输入在 Windows 与 Linux 上产出字节一致。
 
@@ -327,9 +327,9 @@ $ python scripts/scaffold_rules.py validate --dir ./md2pdf
 [PASS] Constitution './md2pdf/.specify/memory/constitution.md' meets all governance criteria.
 
 $ python scripts/scaffold_rules.py inject --dir ./md2pdf --agents "agents,claude,cursor" --strict --dry-run
-[DRY-RUN] would update ./md2pdf/AGENTS.md (812 -> 1840 bytes, +1028)
-[DRY-RUN] would create ./md2pdf/CLAUDE.md (0 -> 960 bytes, +960)
-[DRY-RUN] would create ./md2pdf/.cursor/rules/project-rules.mdc (0 -> 991 bytes, +991)
+[DRY-RUN] would update ./md2pdf/AGENTS.md (1650 -> 3735 bytes, +2085)
+[DRY-RUN] would create ./md2pdf/CLAUDE.md (0 -> 2084 bytes, +2084)
+[DRY-RUN] would create ./md2pdf/.cursor/rules/project-rules.mdc (0 -> 2111 bytes, +2111)
 [SUCCESS] Preview complete: 3 agent file(s) would be affected.
 [DRY-RUN] Nothing was written. Re-run without --dry-run to apply.
 
@@ -407,6 +407,7 @@ pytest -v
 
 | 版本 | 发布日期 | 变更说明 |
 |---|---|---|
+| **v1.4.1** | 2026-12-09 | 对抗审查全面加固：加固 `resolve_within`（拦截 Windows 盘符、反斜杠与空字节）、符号链接安全 `eject`（绝不删除软链目标或穿透软链父目录）、代码块感知的无损标记修复与剥离；`audit` 补齐 Cursor `.mdc` `alwaysApply: true` 校验与父目录软链检查；升级 Cursor/Qoder Frontmatter 解析（空块、重复键、行内注释、`alwaysApply: true`）、原子化 `inject`/`eject` 前置校验、多行 HTML 注释与内联代码剥离顺序、`PermissionError`/`ValueError` 统一退出码 `2`；收紧 askpass 匹配与 `qwen_go`/`qwen-work` 进程正则，补齐叶子文件签名探测与指针模式相对路径计算，`validate` 忽略代码块/注释内占位符，`init` 改为单趟模板替换。测试用例 138 -> 154。 |
 | **v1.4.0** | 2026-12-09 | 全面扩展国产 AI 编码与 Agent 生态支持（总计 15 类标准目标 + 7 个官方规范别名）：新增腾讯 CodeBuddy / WorkBuddy（`CODEBUDDY.md`）、阿里 Qoder（`.qoder/rules/project-rules.md`，自动补全并审计 `trigger: always_on` Frontmatter）、Qwen Code CLI（`QWEN.md`）、通义灵码（`.lingma/rules/project-rules.md`）、百度文心快码 Comate / Zulu（`.comate/rules/project-rules.mdr`）与 iFlow CLI（`IFLOW.md`）；新增 `workbuddy`、`doubao`、`doubao-work`、`qwen-go`、`qwengo`、`qwenwork`、`kimi` 别名归一化，支持环境变量、终端/askpass、父进程与落盘痕迹全链路自动探测。测试用例 133 -> 138。 |
 | **v1.3.0** | 2026-12-09 | 引入 L0 路由入口模板（`AGENTS.md`）与双语初始化（`init --lang zh/en`）；新增 `--mode pointer` 单点同步、`audit` 只读上下文审计（断链、标记完整性、同步漂移、体积预算）与 `inventory` 存量盘点（`greenfield` / `lightweight` / `brownfield` 与 `live / leftover / ghost` 收敛指南）；全面加固符号链接隔离、损坏标记归一化、Markdown 链接解析与 I/O 退出码契约；移除冗余 `README.zh-CN.md`，同步 `examples/minimal-cli`，要求 Python 3.9+。测试用例 83 -> 133。 |
 | **v1.2.1** | 2026-10-15 | 支持自动识别当前正在使用的 Agent 工具（检测 `CLAUDE_CODE`、`CURSOR_AGENT`、`ANTIGRAVITY_AGENT`、`GEMINI_CLI`、`WINDSURF_AGENT`、`TRAE_AGENT` 等环境变量与运行时特征）；`detect` 增加 `--active-only` 查询标志；`inject` / `eject` 原生支持 `--agents auto`（自动解析当前活跃 Agent + 工程已有痕迹）与 `--agents current`。 |

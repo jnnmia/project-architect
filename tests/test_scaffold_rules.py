@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Unit test suite for Project Architect scaffolder and rule injector."""
 
+from __future__ import annotations
+
 import contextlib
 import io
 import json
@@ -95,34 +97,38 @@ class TestScaffoldRules(unittest.TestCase):
         self.assertIn("alwaysApply: true", cursor_content)
 
     def test_marker_single_sided_recovery(self):
-        """Verify injector safely recovers when only start marker or only end marker exists."""
+        """Verify injector losslessly recovers when only start marker or only end marker exists."""
         target_file = self.test_dir / "TEST_RULES.md"
 
-        # Case: Only start marker exists
+        # Case: Only start marker exists -> preserves Prefix and existing prose losslessly
         target_file.write_text("Prefix\n<!-- RULES START -->\nOld content\n", encoding="utf-8")
         scaffold_rules._upsert_marker_section(
             target_file,
             "<!-- RULES START -->",
             "<!-- RULES END -->",
-            "New Valid Rules"
+            "New Valid Rules",
         )
         content = target_file.read_text(encoding="utf-8")
-        self.assertTrue(content.startswith("Prefix\n<!-- RULES START -->"))
+        self.assertIn("Prefix", content)
+        self.assertIn("Old content", content)
+        self.assertEqual(content.count("<!-- RULES START -->"), 1)
+        self.assertEqual(content.count("<!-- RULES END -->"), 1)
         self.assertIn("New Valid Rules", content)
-        self.assertIn("<!-- RULES END -->", content)
 
-        # Case: Only end marker exists
+        # Case: Only end marker exists -> preserves Old Header and Trailing suffix losslessly
         target_file.write_text("Old Header\n<!-- RULES END -->\nTrailing suffix", encoding="utf-8")
         scaffold_rules._upsert_marker_section(
             target_file,
             "<!-- RULES START -->",
             "<!-- RULES END -->",
-            "Replacement Block"
+            "Replacement Block",
         )
         content2 = target_file.read_text(encoding="utf-8")
-        self.assertIn("<!-- RULES START -->", content2)
+        self.assertIn("Old Header", content2)
+        self.assertIn("Trailing suffix", content2)
+        self.assertEqual(content2.count("<!-- RULES START -->"), 1)
+        self.assertEqual(content2.count("<!-- RULES END -->"), 1)
         self.assertIn("Replacement Block", content2)
-        self.assertTrue(content2.endswith("Trailing suffix"))
 
     def test_validate_detects_unresolved_placeholders(self):
         """Verify validate fails when unresolved placeholders remain."""
@@ -419,14 +425,15 @@ class TestAgentKeyValidation(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.test_dir, ignore_errors=True)
 
-    def test_typo_in_agent_list_fails_but_keeps_valid_targets(self):
+    def test_typo_in_agent_list_fails_atomically_and_writes_nothing(self):
         code, _out, err = QuietResult.run(
             scaffold_rules.main, ["inject", "--dir", str(self.test_dir), "--agents", "claude,curor"]
         )
         self.assertEqual(code, 1)
         self.assertIn("Unknown agent key: 'curor'", err)
-        # The valid target is still written, so a single typo does not lose work.
-        self.assertTrue((self.test_dir / "CLAUDE.md").exists())
+        self.assertIn("aliases:", err)
+        # Atomic validation: a typo next to a valid key must write nothing.
+        self.assertFalse((self.test_dir / "CLAUDE.md").exists())
         self.assertFalse((self.test_dir / ".cursor" / "rules" / "project-rules.mdc").exists())
 
     def test_all_unknown_agent_keys_fail_and_write_nothing(self):
@@ -434,7 +441,8 @@ class TestAgentKeyValidation(unittest.TestCase):
             scaffold_rules.main, ["inject", "--dir", str(self.test_dir), "--agents", "bogus"]
         )
         self.assertEqual(code, 1)
-        self.assertIn("No agent context file was updated", err)
+        self.assertIn("nothing was written", err)
+        self.assertIn("aliases:", err)
         self.assertFalse((self.test_dir / "CLAUDE.md").exists())
 
     def test_empty_agent_list_fails(self):
@@ -442,7 +450,7 @@ class TestAgentKeyValidation(unittest.TestCase):
             scaffold_rules.main, ["inject", "--dir", str(self.test_dir), "--agents", "  ,  "]
         )
         self.assertEqual(code, 1)
-        self.assertIn("No agent context file was updated", err)
+        self.assertIn("No agent targets specified", err)
 
 
 class TestDocumentationContract(unittest.TestCase):
@@ -1037,11 +1045,18 @@ class TestAgentTargetSelection(unittest.TestCase):
 
         self.assertTrue((self.test_dir / "AGENTS.md").exists())
         self.assertTrue((self.test_dir / "CLAUDE.md").exists())
-        for rel in [".cursor", ".windsurf", ".trae", "GEMINI.md", ".github"]:
-            with self.subTest(path=rel):
+        for agent, rel in scaffold_rules.AGENT_TARGET_MAP.items():
+            if agent in ("agents", "claude"):
+                continue
+            top_rel = rel.split("/")[0]
+            with self.subTest(agent=agent, path=top_rel):
                 self.assertFalse(
                     (self.test_dir / rel).exists(),
                     f"{rel} was created for a tool the caller did not ask for",
+                )
+                self.assertFalse(
+                    (self.test_dir / top_rel).exists(),
+                    f"{top_rel} was created for a tool the caller did not ask for",
                 )
 
     def test_injecting_every_supported_tool_is_not_the_default_path(self):
@@ -3053,6 +3068,456 @@ class TestDomesticAgentsAndAliases(unittest.TestCase):
                 (d / marker).mkdir(parents=True)
                 sigs = scaffold_rules.detect_agent_signatures(d)
                 self.assertIn(expected, sigs)
+
+
+class TestAdversarialAuditHardening(unittest.TestCase):
+    """Regression suite for the v1.4.1 adversarial audit fixes (P0-P3)."""
+
+    def setUp(self):
+        self.test_dir = Path(tempfile.mkdtemp(prefix="proj_arch_harden_")).resolve()
+        self.chmod_restore: list[tuple[Path, int]] = []
+
+    def tearDown(self):
+        for p, mode in reversed(self.chmod_restore):
+            try:
+                os.chmod(p, mode)
+            except OSError:
+                pass
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def _init_project(self, target: Path | None = None, lang: str = "en") -> Path:
+        root = target or self.test_dir
+        code, _o, err = QuietResult.run(
+            scaffold_rules.main,
+            ["init", "--dir", str(root), "--lang", lang, "--name", "demo", "--purpose", "test service"],
+        )
+        self.assertEqual(code, 0, err)
+        return root
+
+    def _make_symlink(self, link_path: Path, target: Path | str, target_is_directory: bool = False) -> None:
+        try:
+            os.symlink(target, link_path, target_is_directory=target_is_directory)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"Symlinks unavailable in test environment: {exc}")
+
+    def test_resolve_within_rejects_windows_drive_rooted_backslash_and_null_byte(self):
+        for bad in (
+            "/etc/passwd",
+            "\\Windows\\System32",
+            "C:\\Users\\secret.md",
+            "C:relative\\secret.md",
+            "..\\escape.md",
+            "foo\\..\\..\\escape.md",
+            "bad\x00path.md",
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(scaffold_rules.RuleIOError):
+                    scaffold_rules.resolve_within(self.test_dir, bad, "--constitution-path")
+
+    def test_eject_symlink_safety_never_deletes_target_or_prunes_through_symlink_parent(self):
+        self._init_project()
+        # Case 1: symlinked leaf file -> eject deletes symlink only, keeps real target intact
+        real_doc = self.test_dir / "docs" / "real-claude.md"
+        scaffold_rules.write_text(
+            real_doc,
+            "<!-- RULES START -->\ninjected only\n<!-- RULES END -->\n",
+        )
+        claude_link = self.test_dir / "CLAUDE.md"
+        self._make_symlink(claude_link, real_doc)
+        code, _o, err = QuietResult.run(
+            scaffold_rules.main, ["eject", "--dir", str(self.test_dir), "--agents", "claude"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertFalse(claude_link.exists() or claude_link.is_symlink())
+        self.assertTrue(real_doc.is_file())
+        self.assertTrue((self.test_dir / "docs").is_dir())
+
+        # Case 2: symlinked parent directory (.cursor -> realdir) -> never deletes through symlinked parent
+        real_dir = self.test_dir / "realdir"
+        victim = real_dir / "rules" / "project-rules.mdc"
+        scaffold_rules.write_text(
+            victim,
+            "---\nalwaysApply: true\n---\n\n<!-- RULES START -->\ninjected only\n<!-- RULES END -->\n",
+        )
+        cursor_link = self.test_dir / ".cursor"
+        self._make_symlink(cursor_link, real_dir, target_is_directory=True)
+        code2, _o2, err2 = QuietResult.run(
+            scaffold_rules.main, ["eject", "--dir", str(self.test_dir), "--agents", "cursor"]
+        )
+        self.assertEqual(code2, 0, err2)
+        self.assertTrue(cursor_link.is_symlink())
+        self.assertTrue(real_dir.is_dir())
+        self.assertTrue((real_dir / "rules").is_dir())
+
+    def test_fence_aware_markers_and_lossless_repair(self):
+        self._init_project()
+        claude = self.test_dir / "CLAUDE.md"
+        # Markers inside a fenced code block must NOT be treated as live boundary markers
+        fenced_doc = (
+            "# Team Docs\n\n"
+            "```markdown\n"
+            "<!-- RULES START -->\n"
+            "example snippet\n"
+            "<!-- RULES END -->\n"
+            "```\n"
+        )
+        scaffold_rules.write_text(claude, fenced_doc)
+        state, _ = scaffold_rules._extract_marker_block(fenced_doc)
+        self.assertEqual(state, "none")
+
+        code, _o, err = QuietResult.run(
+            scaffold_rules.main, ["inject", "--dir", str(self.test_dir), "--agents", "claude"]
+        )
+        self.assertEqual(code, 0, err)
+        updated = scaffold_rules.read_text(claude)
+        self.assertIn("example snippet", updated)
+        state2, _ = scaffold_rules._extract_marker_block(updated)
+        self.assertEqual(state2, "ok")
+
+        # Audit passes even with fenced example markers present
+        code_a, out_a, err_a = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(self.test_dir), "--agents", "claude"]
+        )
+        self.assertEqual(code_a, 0, out_a + err_a)
+
+        # Eject strips only the real block and preserves the fenced example snippet
+        code_e, _oe, err_e = QuietResult.run(
+            scaffold_rules.main, ["eject", "--dir", str(self.test_dir), "--agents", "claude"]
+        )
+        self.assertEqual(code_e, 0, err_e)
+        ejected = scaffold_rules.read_text(claude)
+        self.assertIn("example snippet", ejected)
+        self.assertEqual(scaffold_rules._extract_marker_block(ejected)[0], "none")
+
+    def test_audit_enforces_cursor_mdc_frontmatter(self):
+        self._init_project()
+        code, _o, err = QuietResult.run(
+            scaffold_rules.main, ["inject", "--dir", str(self.test_dir), "--agents", "cursor"]
+        )
+        self.assertEqual(code, 0, err)
+        mdc = self.test_dir / ".cursor" / "rules" / "project-rules.mdc"
+        original = scaffold_rules.read_text(mdc)
+        # Strip frontmatter -> audit MUST fail with exit 1
+        body_only = original.split("---", 2)[2].lstrip()
+        scaffold_rules.write_text(mdc, body_only)
+        c_fail, out_fail, _e = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(self.test_dir), "--agents", "cursor"]
+        )
+        self.assertEqual(c_fail, 1, out_fail)
+        self.assertIn("alwaysApply: true", out_fail)
+
+        # Empty frontmatter + inline comment + duplicate keys edge cases
+        fixed_empty = scaffold_rules._ensure_mdc_frontmatter("---\n---\nbody\n")
+        self.assertTrue(scaffold_rules._has_valid_mdc_frontmatter(fixed_empty))
+        fixed_comment = scaffold_rules._ensure_mdc_frontmatter("---\nalwaysApply: false # keep\n---\nbody\n")
+        self.assertIn("# keep", fixed_comment)
+        self.assertTrue(scaffold_rules._has_valid_mdc_frontmatter(fixed_comment))
+        fixed_dup = scaffold_rules._ensure_mdc_frontmatter(
+            "---\nalwaysApply: false\nalwaysApply: true\n---\nbody\n"
+        )
+        self.assertEqual(fixed_dup.count("alwaysApply:"), 1)
+        self.assertTrue(scaffold_rules._has_valid_mdc_frontmatter(fixed_dup))
+
+    def test_qoder_frontmatter_edge_cases_always_apply_empty_quoted_comments_and_custom_eject(self):
+        self._init_project()
+        qpath = self.test_dir / ".qoder" / "rules" / "project-rules.md"
+
+        # Empty frontmatter, quoted trigger + comment, duplicate keys
+        self.assertTrue(scaffold_rules._has_valid_qoder_frontmatter(
+            scaffold_rules._ensure_qoder_frontmatter("---\n---\nbody\n")
+        ))
+        q_comment = scaffold_rules._ensure_qoder_frontmatter('---\ntrigger: "always_on" # keep\n---\nbody\n')
+        self.assertIn("# keep", q_comment)
+        self.assertTrue(scaffold_rules._has_valid_qoder_frontmatter(q_comment))
+        q_dup = scaffold_rules._ensure_qoder_frontmatter("---\ntrigger: manual\ntrigger: always_on\n---\nbody\n")
+        self.assertEqual(q_dup.count("trigger:"), 1)
+        self.assertTrue(scaffold_rules._has_valid_qoder_frontmatter(q_dup))
+
+        # Pure alwaysApply: true -> untouched by inject, valid in audit, cleanly deleted by eject
+        scaffold_rules.write_text(qpath, "---\nalwaysApply: true\n---\n")
+        c_inj, _o, err = QuietResult.run(
+            scaffold_rules.main, ["inject", "--dir", str(self.test_dir), "--agents", "qoder"]
+        )
+        self.assertEqual(c_inj, 0, err)
+        self.assertIn("alwaysApply: true", scaffold_rules.read_text(qpath))
+        c_aud, out_a, err_a = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(self.test_dir), "--agents", "qoder", "--strict"]
+        )
+        self.assertEqual(c_aud, 0, out_a + err_a)
+        c_ej, _oe, err_e = QuietResult.run(
+            scaffold_rules.main, ["eject", "--dir", str(self.test_dir), "--agents", "qoder"]
+        )
+        self.assertEqual(c_ej, 0, err_e)
+        self.assertFalse(qpath.exists())
+
+        # Custom frontmatter only (description + trigger) -> preserved after eject
+        scaffold_rules.write_text(qpath, "---\ndescription: Custom Qoder rule\ntrigger: always_on\n---\n")
+        QuietResult.run(scaffold_rules.main, ["inject", "--dir", str(self.test_dir), "--agents", "qoder"])
+        QuietResult.run(scaffold_rules.main, ["eject", "--dir", str(self.test_dir), "--agents", "qoder"])
+        self.assertTrue(qpath.is_file())
+        self.assertIn("Custom Qoder rule", scaffold_rules.read_text(qpath))
+
+    def test_null_byte_and_permission_error_exit_2_cleanly(self):
+        self._init_project()
+        c_null, _o, e_null = QuietResult.run(
+            scaffold_rules.main,
+            ["validate", "--dir", str(self.test_dir), "--constitution-path", "bad\x00.md"],
+        )
+        self.assertEqual(c_null, 2)
+        self.assertIn("null byte", e_null)
+
+        if os.name == "posix" and os.geteuid() != 0:
+            locked = self.test_dir / "locked_dir"
+            locked.mkdir()
+            (locked / "app.py").write_text("x = 1\n", encoding="utf-8")
+            self.chmod_restore.append((locked, 0o755))
+            os.chmod(locked, 0o000)
+            c_inv, _oi, e_inv = QuietResult.run(
+                scaffold_rules.main, ["inventory", "--dir", str(locked)]
+            )
+            self.assertEqual(c_inv, 2)
+            self.assertTrue(e_inv.strip())
+
+    def test_inject_and_eject_prevalidation_atomicity_and_empty_eject(self):
+        self._init_project()
+        # Regular file occupying .cursor ancestor -> injecting claude,cursor must fail BEFORE writing CLAUDE.md
+        scaffold_rules.write_text(self.test_dir / ".cursor", "blocker file\n")
+        c_inj, _o, err = QuietResult.run(
+            scaffold_rules.main, ["inject", "--dir", str(self.test_dir), "--agents", "claude,cursor"]
+        )
+        self.assertEqual(c_inj, 2)
+        self.assertIn("regular file", err)
+        self.assertFalse((self.test_dir / "CLAUDE.md").exists())
+
+        # Empty --agents on eject returns exit 1
+        c_ej, _oe, ee = QuietResult.run(
+            scaffold_rules.main, ["eject", "--dir", str(self.test_dir), "--agents", " , "]
+        )
+        self.assertEqual(c_ej, 1)
+        self.assertIn("No agent targets specified", ee)
+
+        # Unknown key on eject lists aliases
+        c_ej2, _oe2, ee2 = QuietResult.run(
+            scaffold_rules.main, ["eject", "--dir", str(self.test_dir), "--agents", "bogus"]
+        )
+        self.assertEqual(c_ej2, 1)
+        self.assertIn("aliases:", ee2)
+
+    def test_multiline_html_comment_and_inline_code_link_audit(self):
+        self._init_project()
+        claude = self.test_dir / "CLAUDE.md"
+        # Multi-line HTML comment + inline `<!--` must NOT swallow subsequent broken link
+        scaffold_rules.write_text(
+            claude,
+            "# Notes\n\n<!-- multi\nline comment -->\n\nUse `<!--` syntax.\n\n[broken](missing.md)\n",
+        )
+        c1, out1, _e1 = QuietResult.run(
+            scaffold_rules.main, ["audit", "--dir", str(self.test_dir), "--agents", "claude"]
+        )
+        self.assertEqual(c1, 1, out1)
+        self.assertIn("missing.md", out1)
+
+        # @john.doe is NOT an import; @rules/custom.mdr IS an import; backslash/drive/null rejected
+        self.assertIsNone(scaffold_rules._AT_IMPORT_RE.search("@john.doe"))
+        self.assertIsNotNone(scaffold_rules._AT_IMPORT_RE.search("@rules/custom.mdr"))
+        for bad_line in (
+            "[win](C:/Windows/win.ini)",
+            "[bs](docs\\file.md)",
+            "[nul](a%00b.md)",
+            "@/etc/passwd",
+            "@missing.mdr",
+        ):
+            with self.subTest(bad_line=bad_line):
+                scaffold_rules.write_text(claude, f"# Notes\n\n{bad_line}\n")
+                cb, ob, _eb = QuietResult.run(
+                    scaffold_rules.main, ["audit", "--dir", str(self.test_dir), "--agents", "claude"]
+                )
+                self.assertEqual(cb, 1, f"{bad_line} should fail audit: {ob}")
+
+    def test_askpass_positives_negatives_and_qwen_go_process_names(self):
+        for bad in (
+            "/home/cursor/vscode/askpass.sh",
+            "/opt/cursor-theme/askpass.sh",
+            "/users/alice-cursor.exe",
+        ):
+            self.assertEqual(
+                scaffold_rules.detect_active_agents({"VSCODE_GIT_ASKPASS_MAIN": bad}, proc_names=[]),
+                [],
+                bad,
+            )
+        for var, good in (
+            ("VSCODE_GIT_ASKPASS_MAIN", "/usr/share/cursor/resources/app/askpass.sh"),
+            ("VSCODE_GIT_ASKPASS_MAIN", "/snap/cursor/current/resources/app/askpass.sh"),
+            ("VSCODE_GIT_ASKPASS_MAIN", "C:\\Program Files\\Cursor\\Cursor.exe"),
+            ("VSCODE_GIT_ASKPASS_NODE", "/Applications/Cursor.app/Contents/Frameworks/node"),
+        ):
+            found = [
+                a for a, _ in scaffold_rules.detect_active_agents({var: good}, proc_names=[])
+            ]
+            self.assertEqual(found, ["cursor"], f"{var}={good}")
+
+        for proc in ("qwen_go", "qwen-work", "qwen_work"):
+            found = [a for a, _ in scaffold_rules.detect_active_agents({}, proc_names=[proc])]
+            self.assertEqual(found, ["agents"], proc)
+
+    def test_pointer_mode_computes_relative_path_and_strict_with_aliases(self):
+        self._init_project()
+        # Inject pointer mode with aliases workbuddy (-> codebuddy) and kimi (-> agents) + cursor (nested)
+        c_inj, _o, err = QuietResult.run(
+            scaffold_rules.main,
+            [
+                "inject",
+                "--dir",
+                str(self.test_dir),
+                "--agents",
+                "kimi,workbuddy,cursor",
+                "--mode",
+                "pointer",
+                "--strict",
+            ],
+        )
+        self.assertEqual(c_inj, 0, err)
+        self.assertTrue((self.test_dir / "CODEBUDDY.md").is_file())
+        cursor_text = scaffold_rules.read_text(self.test_dir / ".cursor" / "rules" / "project-rules.mdc")
+        self.assertIn("../../AGENTS.md", cursor_text)
+
+        # Audit using aliases must pass strictly
+        c_aud, out_a, err_a = QuietResult.run(
+            scaffold_rules.main,
+            ["audit", "--dir", str(self.test_dir), "--agents", "workbuddy,kimi,cursor", "--strict"],
+        )
+        self.assertEqual(c_aud, 0, out_a + err_a)
+
+    def test_detect_signatures_leaf_files_file_vs_dir_and_fail_if_empty_with_active_agent(self):
+        # Leaf-file signatures detected for windsurf, trae, continue, lingma, comate
+        for agent, rel in (
+            ("windsurf", ".windsurf/rules/project-rules.md"),
+            ("trae", ".trae/rules/project_rules.md"),
+            ("continue", ".continue/prompts/project-rules.md"),
+            ("lingma", ".lingma/rules/project-rules.md"),
+            ("comate", ".comate/rules/project-rules.mdr"),
+        ):
+            sub = self.test_dir / f"leaf_{agent}"
+            scaffold_rules.write_text(sub / rel, "# rule\n")
+            sigs = scaffold_rules.detect_agent_signatures(sub)
+            self.assertIn(agent, sigs)
+            self.assertIn(rel, sigs[agent])
+
+        # Negative file-vs-dir checks: directory named CLAUDE.md is NOT a claude file signature;
+        # regular file named .cursor is NOT a cursor dir signature
+        neg = self.test_dir / "neg_sig"
+        (neg / "CLAUDE.md").mkdir(parents=True)
+        scaffold_rules.write_text(neg / ".cursor", "not a dir\n")
+        neg_sigs = scaffold_rules.detect_agent_signatures(neg)
+        self.assertNotIn("claude", neg_sigs)
+        self.assertNotIn("cursor", neg_sigs)
+
+        # detect --fail-if-empty exits 0 when an active runtime agent is present
+        empty_dir = self.test_dir / "empty_active"
+        empty_dir.mkdir()
+        with mock.patch.dict(os.environ, {"ACTIVE_AGENT": "workbuddy"}, clear=True):
+            c_det, _od, _ed = QuietResult.run(
+                scaffold_rules.main, ["detect", "--dir", str(empty_dir), "--fail-if-empty"]
+            )
+            self.assertEqual(c_det, 0)
+            c_ao, o_ao, _ea = QuietResult.run(
+                scaffold_rules.main, ["detect", "--dir", str(empty_dir), "--active-only"]
+            )
+            self.assertEqual(c_ao, 0)
+            self.assertEqual(o_ao.strip(), "codebuddy")
+
+    def test_audit_catches_escaping_parent_symlink_in_default_scan(self):
+        self._init_project()
+        outside = Path(tempfile.mkdtemp(prefix="proj_arch_outside_")).resolve()
+        try:
+            self._make_symlink(self.test_dir / ".cursor", outside, target_is_directory=True)
+            c_aud, _o, err = QuietResult.run(
+                scaffold_rules.main, ["audit", "--dir", str(self.test_dir)]
+            )
+            self.assertEqual(c_aud, 2)
+            self.assertIn("outside", err)
+        finally:
+            shutil.rmtree(outside, ignore_errors=True)
+
+    def test_validate_ignores_placeholders_in_code_blocks_inline_code_and_html_comments(self):
+        self._init_project()
+        const = self.test_dir / ".specify" / "memory" / "constitution.md"
+        scaffold_rules.write_text(
+            const,
+            "# Constitution\n\n"
+            "Version change: 1.0.0\n\n"
+            "## Core Principles\n\n"
+            "### Modular Architecture\n"
+            "- Code MUST isolate domain logic.\n"
+            "- Rationale: keeps tests fast.\n\n"
+            "Ignore inline `[FAKE_INLINE_SLOT]` and comment <!-- [FAKE_COMMENT_SLOT] -->.\n\n"
+            "```text\n[FAKE_FENCED_SLOT]\n```\n",
+        )
+        c_val, out_v, err_v = QuietResult.run(
+            scaffold_rules.main, ["validate", "--dir", str(self.test_dir)]
+        )
+        self.assertEqual(c_val, 0, out_v + err_v)
+
+    def test_init_single_pass_template_rendering_prevents_placeholder_chaining(self):
+        c, _o, err = QuietResult.run(
+            scaffold_rules.main,
+            [
+                "init",
+                "--dir",
+                str(self.test_dir),
+                "--lang",
+                "en",
+                "--name",
+                "[PROJECT_PURPOSE_SUMMARY]",
+                "--purpose",
+                "REAL_PURPOSE",
+            ],
+        )
+        self.assertEqual(c, 0, err)
+        const_text = scaffold_rules.read_text(self.test_dir / ".specify" / "memory" / "constitution.md")
+        self.assertIn("[PROJECT_PURPOSE_SUMMARY]", const_text)
+        self.assertEqual(const_text.count("REAL_PURPOSE"), 1)
+
+    def test_dry_run_byte_accuracy_for_qoder_and_comate(self):
+        self._init_project()
+        c_dry, out_dry, err_dry = QuietResult.run(
+            scaffold_rules.main,
+            ["inject", "--dir", str(self.test_dir), "--agents", "qoder,comate", "--dry-run"],
+        )
+        self.assertEqual(c_dry, 0, err_dry)
+        c_apply, _oa, err_a = QuietResult.run(
+            scaffold_rules.main,
+            ["inject", "--dir", str(self.test_dir), "--agents", "qoder,comate"],
+        )
+        self.assertEqual(c_apply, 0, err_a)
+        qbytes = (self.test_dir / ".qoder" / "rules" / "project-rules.md").stat().st_size
+        cbytes = (self.test_dir / ".comate" / "rules" / "project-rules.mdr").stat().st_size
+        self.assertIn(f"(0 -> {qbytes} bytes", out_dry)
+        self.assertIn(f"(0 -> {cbytes} bytes", out_dry)
+
+    def test_inventory_recognizes_domestic_agent_files_and_dirs(self):
+        self._init_project()
+        for rel in (
+            "CODEBUDDY.md",
+            ".qoder/rules/project-rules.md",
+            "QWEN.md",
+            ".lingma/rules/project-rules.md",
+            ".comate/rules/project-rules.mdr",
+            "IFLOW.md",
+        ):
+            scaffold_rules.write_text(self.test_dir / rel, "# rule\n")
+        for d in (".workbuddy", ".kimi-code", ".doubao", ".qwenwork"):
+            (self.test_dir / d).mkdir(parents=True, exist_ok=True)
+        c_inv, out_inv, err_inv = QuietResult.run(
+            scaffold_rules.main, ["inventory", "--dir", str(self.test_dir), "--json"]
+        )
+        self.assertEqual(c_inv, 0, err_inv)
+        report = json.loads(out_inv)
+        ctx_agents = {entry["agent"] for entry in report["context_files"]}
+        self.assertTrue({"codebuddy", "qoder", "qwen", "lingma", "comate", "iflow"}.issubset(ctx_agents))
+        on_disk = report["on_disk_tools"]
+        for expected in ("codebuddy", "qoder", "qwen", "lingma", "comate", "iflow", "agents"):
+            self.assertIn(expected, on_disk)
 
 
 if __name__ == "__main__":

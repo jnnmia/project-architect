@@ -4,7 +4,7 @@
 
 [![skills.sh](https://skills.sh/b/jnnmia/project-architect)](https://skills.sh/jnnmia/project-architect)
 
-Project Architect is an engineering governance and architecture scaffolding tool designed for AI-assisted software development. It guides technology stack selection through quantified decision trees, establishes non-negotiable project ground rules as hard constraints, and synchronizes rules across Cursor, Claude Code, GitHub Copilot, and Gemini CLI using non-invasive boundary markers.
+Project Architect is an engineering governance and architecture scaffolding tool designed for AI-assisted software development. It guides technology stack selection through quantified decision trees, establishes non-negotiable project ground rules as hard constraints, and synchronizes rules across Cursor, Claude Code, GitHub Copilot, Gemini CLI, Windsurf, Trae, Cline, Continue, CodeBuddy/WorkBuddy, Qoder, Qwen Code, Tongyi Lingma, Baidu Comate, and iFlow using non-invasive boundary markers.
 
 > **Sister Skill**: For non-engineering knowledge workflows (research, long-form writing, client delivery, and curated knowledge bases), use **[workspace-architect](https://github.com/jnnmia/workspace-architect)**; both skills use orthogonal boundary markers and can safely coexist in hybrid repositories.
 
@@ -77,7 +77,7 @@ Project Architect distributes rules to 15 major international and Chinese AI pro
 | **Baidu Comate / Zulu** | `comate` | `.comate/rules/project-rules.mdr` | Marker-wrapped Baidu Comate `.mdr` rule file |
 | **iFlow CLI** | `iflow` | `IFLOW.md` | Marker-wrapped Alibaba iFlow CLI root instructions |
 
-> **Friendly Aliases Without Repo Pollution**: Clients that follow the official `CODEBUDDY.md` or `AGENTS.md` standard (WorkBuddy, Doubao Work, QwenWork / Qwen Go, Kimi Code CLI) can be passed directly by name (for example `--agents workbuddy` or `--agents doubao`); the CLI normalizes them to their official target file without inventing non-standard filenames.
+> **Friendly Aliases, Explicit Overrides & Zero Repo Pollution**: Clients that follow the official `CODEBUDDY.md` or `AGENTS.md` standard (WorkBuddy, Doubao Work, QwenWork / Qwen Go, Kimi Code CLI) can be passed directly by name (for example `--agents workbuddy` or `--agents doubao`); the CLI normalizes them to their official target file without inventing non-standard filenames. Runtime auto-detection also honors `ACTIVE_AGENT` / `CURRENT_AGENT` / `AGENT_TOOL` environment overrides (including all aliases).
 
 ### Inject Only What You Use
 
@@ -320,8 +320,8 @@ Scripted callers must branch on the exit code rather than matching output text.
 | Code | Meaning |
 |---|---|
 | `0` | Success (including `detect` and `inventory` when no traces exist) |
-| `1` | Rule-level failure: validation errors, `audit` failures (broken links, drift, marker corruption, empty `--agents`, or `--strict` alerts for context budgets / missing targets / zero principles), `inject --strict` errors (no principles extracted or `--mode pointer` missing a managed `AGENTS.md`), an unrecognised `--agents` key, or `detect --fail-if-empty` finding no tool traces (or no active agent under `--active-only`) |
-| `2` | I/O or argument failure: missing or non-directory `--dir`, unreadable or unwritable constitution/target file (directory collision or non-UTF-8 encoding), missing asset template, `--constitution-path` or symlink escaping the project root, missing required `--agents`, or negative integer flags |
+| `1` | Rule-level failure: validation errors, `audit` failures (broken links, drift, marker corruption, missing `alwaysApply: true` in Cursor `.mdc` or `trigger: always_on` in Qoder rules, empty `--agents`, or `--strict` alerts for context budgets / missing targets / zero principles), `inject --strict` errors (no principles extracted or `--mode pointer` missing a managed `AGENTS.md`), an unrecognised `--agents` key (atomic rejection — nothing written), or `detect --fail-if-empty` finding neither on-disk traces nor an active runtime agent (or no active agent under `--active-only`) |
+| `2` | I/O or argument failure: missing or non-directory `--dir`, unreadable or unwritable constitution/target file (directory collision, permission error, or non-UTF-8 encoding), missing asset template, `--constitution-path` or symlink escaping the project root (including null bytes or Windows drive paths), missing required `--agents`, or negative integer flags |
 
 All generated files are written as **UTF-8 without BOM, LF line endings**, so the same
 input produces byte-identical output on Windows and Linux.
@@ -341,9 +341,9 @@ $ python scripts/scaffold_rules.py validate --dir ./md2pdf
 [PASS] Constitution './md2pdf/.specify/memory/constitution.md' meets all governance criteria.
 
 $ python scripts/scaffold_rules.py inject --dir ./md2pdf --agents "agents,claude,cursor" --strict --dry-run
-[DRY-RUN] would update ./md2pdf/AGENTS.md (780 -> 1790 bytes, +1010)
-[DRY-RUN] would create ./md2pdf/CLAUDE.md (0 -> 940 bytes, +940)
-[DRY-RUN] would create ./md2pdf/.cursor/rules/project-rules.mdc (0 -> 971 bytes, +971)
+[DRY-RUN] would update ./md2pdf/AGENTS.md (1752 -> 3915 bytes, +2163)
+[DRY-RUN] would create ./md2pdf/CLAUDE.md (0 -> 2162 bytes, +2162)
+[DRY-RUN] would create ./md2pdf/.cursor/rules/project-rules.mdc (0 -> 2189 bytes, +2189)
 [SUCCESS] Preview complete: 3 agent file(s) would be affected.
 [DRY-RUN] Nothing was written. Re-run without --dry-run to apply.
 
@@ -421,6 +421,7 @@ Issues and Merge Requests are welcome. Before contributing, please review the de
 
 | Version | Release Date | Description |
 |---|---|---|
+| **v1.4.1** | 2026-12-09 | Adversarial-audit hardening: strengthens `resolve_within` (rejects Windows drive prefixes, backslashes, and null bytes), makes `eject` symlink-safe (never deletes symlink targets or prunes through symlinked parents), and adds fence-aware lossless marker recovery; `audit` now enforces Cursor `.mdc` `alwaysApply: true` frontmatter and catches escaping parent symlinks; upgrades Cursor/Qoder frontmatter parsing (empty blocks, duplicate keys, inline comments, `alwaysApply: true`), enforces atomic `inject`/`eject` pre-validation, fixes multi-line HTML comment vs inline-code stripping order, and maps `PermissionError`/`ValueError` cleanly to exit `2`; tightens askpass matching and `qwen_go`/`qwen-work` process regexes, adds leaf-file signature detection and relative pointer paths, ignores code/comment placeholders in `validate`, and switches `init` to single-pass template rendering. Test suite: 138 -> 154 cases. |
 | **v1.4.0** | 2026-12-09 | Expands domestic Chinese AI coding & agent ecosystem support (15 canonical targets + 7 official standard aliases): adds Tencent CodeBuddy / WorkBuddy (`CODEBUDDY.md`), Alibaba Qoder (`.qoder/rules/project-rules.md` with automatic `trigger: always_on` YAML frontmatter injection and audit validation), Qwen Code CLI (`QWEN.md`), Tongyi Lingma (`.lingma/rules/project-rules.md`), Baidu Comate / Zulu (`.comate/rules/project-rules.mdr`), and iFlow CLI (`IFLOW.md`); adds `workbuddy`, `doubao`, `doubao-work`, `qwen-go`, `qwengo`, `qwenwork`, and `kimi` friendly aliases with full runtime environment, terminal/askpass, ancestor-process, and on-disk auto-detection. Test suite: 133 -> 138 cases. |
 | **v1.3.0** | 2026-12-09 | Introduces L0 router entry templates (`AGENTS.md`) and bilingual initialization (`init --lang zh/en`); adds `--mode pointer` single-hub sync, read-only `audit` (link resolution, marker integrity, sync drift, context budgets), and read-only `inventory` with brownfield adoption guardrails (`greenfield` / `lightweight` / `brownfield` and `live / leftover / ghost` classification); hardens symlink containment, marker normalization, Markdown link parsing, and exit code 2 I/O handling; drops duplicate `README.zh-CN.md`, refreshes `examples/minimal-cli`, and requires Python 3.9+. Test suite: 83 -> 133 cases. |
 | **v1.2.1** | 2026-10-15 | Adds automatic recognition of active agent tools from runtime environment (`CLAUDE_CODE`, `CURSOR_AGENT`, `ANTIGRAVITY_AGENT`, `GEMINI_CLI`, `WINDSURF_AGENT`, `TRAE_AGENT`, etc.); adds `--active-only` flag to `detect`; natively supports `--agents auto` (resolves active agent + on-disk traces) and `--agents current` in `inject` and `eject`. |

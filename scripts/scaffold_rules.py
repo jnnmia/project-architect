@@ -7,14 +7,16 @@ managing the project constitution, and injecting rules into multi-agent context 
 Exit codes:
     0  Success.
     1  Rule-level failure: validation errors, missing constitution file, audit
-       failures (broken links, marker corruption, sync drift, invalid --agents,
+       failures (broken links, marker corruption, missing alwaysApply: true in
+       .mdc or trigger: always_on in Qoder rules, sync drift, invalid --agents,
        or --strict warnings), no principles extracted under --strict (or missing
        unmanaged AGENTS.md under --mode pointer --strict), an unknown agent key,
-       or `detect --fail-if-empty` finding no tool signature (or no active agent
-       under `--active-only`).
+       or `detect --fail-if-empty` finding neither tool signatures nor an active
+       runtime agent (or no active agent under `--active-only`).
     2  I/O or usage failure: missing/non-directory `--dir`, unreadable or
-       unwritable file/directory, directory-where-file-expected collision,
-       missing asset template, symlink loop or path escaping the project root,
+       unwritable file/directory, directory-where-file-expected collision on
+       init/inject/eject, missing asset template, symlink loop or path escaping
+       the project root (including null bytes / Windows drive prefixes),
        non-UTF-8 file, or invalid CLI flags / missing required `--agents`.
 """
 
@@ -28,6 +30,7 @@ import re
 import sys
 import urllib.parse
 from pathlib import Path
+from typing import NamedTuple
 
 DEFAULT_START_MARKER = "<!-- RULES START -->"
 DEFAULT_END_MARKER = "<!-- RULES END -->"
@@ -43,11 +46,51 @@ def normalise_newlines(text: str) -> str:
 
 
 def _safe_resolve(path: Path) -> Path:
-    """Resolve a path, converting OSError / symlink-loop RuntimeError to RuleIOError."""
+    """Resolve a path, converting OSError / symlink-loop RuntimeError / null bytes to RuleIOError."""
     try:
         return path.resolve()
-    except (OSError, RuntimeError) as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         raise RuleIOError(f"Cannot resolve path {path}: {exc}") from exc
+
+
+def _safe_exists(path: Path) -> bool:
+    """Check path existence, converting PermissionError / unexpected OSError to RuleIOError."""
+    try:
+        return path.exists()
+    except (OSError, ValueError) as exc:
+        raise RuleIOError(f"Cannot access {path}: {exc}") from exc
+
+
+def _safe_is_file(path: Path) -> bool:
+    """Check regular file, converting PermissionError / unexpected OSError to RuleIOError."""
+    try:
+        return path.is_file()
+    except (OSError, ValueError) as exc:
+        raise RuleIOError(f"Cannot inspect {path}: {exc}") from exc
+
+
+def _safe_is_dir(path: Path) -> bool:
+    """Check directory, converting PermissionError / unexpected OSError to RuleIOError."""
+    try:
+        return path.is_dir()
+    except (OSError, ValueError) as exc:
+        raise RuleIOError(f"Cannot inspect {path}: {exc}") from exc
+
+
+def _safe_iterdir(path: Path) -> list[Path]:
+    """List sorted directory entries, converting OSError / PermissionError to RuleIOError."""
+    try:
+        return sorted(path.iterdir(), key=lambda p: p.name)
+    except OSError as exc:
+        raise RuleIOError(f"Cannot list directory {path}: {exc}") from exc
+
+
+def _safe_stat_size(path: Path) -> int:
+    """Return byte size, converting OSError to RuleIOError."""
+    try:
+        return path.stat().st_size
+    except OSError as exc:
+        raise RuleIOError(f"Cannot stat {path}: {exc}") from exc
 
 
 def _safe_mkdir(path: Path) -> None:
@@ -67,15 +110,18 @@ def _safe_unlink(path: Path) -> None:
 
 
 def _is_symlink_or_junction(path: Path) -> bool:
-    """Return True if path is a symlink or Windows NTFS junction."""
-    if path.is_symlink():
-        return True
+    """Return True if path is a symlink or Windows NTFS junction, raising RuleIOError on access errors."""
+    try:
+        if path.is_symlink():
+            return True
+    except OSError as exc:
+        raise RuleIOError(f"Cannot inspect {path}: {exc}") from exc
     is_junction = getattr(os.path, "isjunction", None)
     if is_junction is not None:
         try:
             return bool(is_junction(path))
-        except OSError:
-            return False
+        except OSError as exc:
+            raise RuleIOError(f"Cannot inspect {path}: {exc}") from exc
     return False
 
 
@@ -92,7 +138,7 @@ def read_text(source: Path | str) -> str:
     except OSError as exc:
         # Windows reports opening a directory as [Errno 13] Permission denied,
         # which sends people hunting for ACLs instead of noticing the typo.
-        if isinstance(exc, IsADirectoryError) or path.is_dir():
+        if isinstance(exc, IsADirectoryError) or _safe_is_dir(path):
             raise RuleIOError(f"Cannot read {path}: it is a directory, not a file.") from None
         raise RuleIOError(f"Cannot read {path}: {exc}") from exc
 
@@ -121,7 +167,7 @@ def write_text(destination: Path, text: str) -> None:
     except OSError as exc:
         # Read-only files, full disks and permissions must surface as a clean
         # error code, not an OSError traceback past the exit-code contract.
-        if isinstance(exc, IsADirectoryError) or destination.is_dir():
+        if isinstance(exc, IsADirectoryError) or _safe_is_dir(destination):
             raise RuleIOError(f"Cannot write {destination}: it is a directory.") from exc
         raise RuleIOError(f"Cannot write {destination}: {exc}") from exc
 
@@ -165,28 +211,48 @@ def _chase_symlinks(path: Path) -> Path:
     return _safe_resolve(curr)
 
 
+def _is_windows_or_absolute_relpath(raw: str) -> bool:
+    """Return True if raw uses POSIX root, Windows drive/root prefixes, or native anchors."""
+    if not raw:
+        return False
+    if "\x00" in raw:
+        return True
+    if raw.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", raw):
+        return True
+    candidate = Path(raw)
+    return bool(
+        candidate.is_absolute()
+        or candidate.anchor
+        or candidate.drive
+        or candidate.root
+    )
+
+
+def _render_template(template: str, replacements: Mapping[str, str]) -> str:
+    """Substitute template placeholders in a single pass so replacement values never chain."""
+    if not replacements:
+        return template
+    pattern = re.compile("|".join(re.escape(k) for k in replacements))
+    return pattern.sub(lambda match: replacements[match.group(0)], template)
+
+
 def resolve_within(root: Path, relative: str, flag: str) -> Path:
-    """Resolve a project-relative path, refusing anything that escapes root.
+    """Resolve a project-relative path, rejecting absolutes, drive prefixes, '..', and escaping symlinks.
 
     `root` must already be resolved by the caller: on a network share every
     resolve() costs several round-trips, and re-resolving a path we just
     resolved is pure waste.
-
-    The reference documentation promises that targets stay inside the project
-    root; pathlib does not enforce that on its own. Joining with `/` silently
-    replaces the base when given an absolute path, and '..' climbs out
-    unchallenged, both of which let a caller pull outside content or symlinks
-    into/out of the project root.
     """
-    candidate = Path(relative)
+    if "\x00" in relative:
+        raise RuleIOError(f"{flag} contains an invalid null byte in path '{relative!r}'.")
 
-    if candidate.is_absolute():
+    if _is_windows_or_absolute_relpath(relative):
         raise RuleIOError(
             f"{flag} must stay inside the project root ({root}), "
-            f"but '{relative}' is an absolute path."
+            f"but '{relative}' is an absolute or rooted path."
         )
 
-    parts = [p for p in candidate.parts if p not in ("", ".")]
+    parts = [p for p in relative.replace("\\", "/").split("/") if p not in ("", ".")]
     if ".." in parts:
         raise RuleIOError(
             f"{flag} must stay inside the project root ({root}), "
@@ -255,15 +321,15 @@ AGENT_SIGNATURES: dict[str, tuple[str, ...]] = {
     "copilot": (".github/copilot-instructions.md",),
     "gemini": ("GEMINI.md", ".gemini"),
     "cursor": (".cursor/rules/project-rules.mdc", ".cursor/rules", ".cursor", ".cursorrules"),
-    "windsurf": (".windsurf",),
-    "trae": (".trae",),
+    "windsurf": (".windsurf/rules/project-rules.md", ".windsurf/rules", ".windsurf"),
+    "trae": (".trae/rules/project_rules.md", ".trae/rules", ".trae"),
     "cline": (".clinerules", ".cline"),
-    "continue": (".continue",),
+    "continue": (".continue/prompts/project-rules.md", ".continue/prompts", ".continue"),
     "codebuddy": ("CODEBUDDY.md", ".codebuddy", ".workbuddy"),
     "qoder": (".qoder/rules/project-rules.md", ".qoder/rules", ".qoder"),
     "qwen": ("QWEN.md", ".qwen"),
-    "lingma": (".lingma/rules", ".lingma"),
-    "comate": (".comate/rules", ".comate"),
+    "lingma": (".lingma/rules/project-rules.md", ".lingma/rules", ".lingma"),
+    "comate": (".comate/rules/project-rules.mdr", ".comate/rules", ".comate"),
     "iflow": ("IFLOW.md", ".iflow"),
 }
 
@@ -278,7 +344,12 @@ FILE_ONLY_SIGNATURES: frozenset[str] = frozenset({
     ".github/copilot-instructions.md",
     ".cursor/rules/project-rules.mdc",
     ".cursorrules",
+    ".windsurf/rules/project-rules.md",
+    ".trae/rules/project_rules.md",
+    ".continue/prompts/project-rules.md",
     ".qoder/rules/project-rules.md",
+    ".lingma/rules/project-rules.md",
+    ".comate/rules/project-rules.mdr",
 })
 
 # Environment variable indicators for active runtime agents.
@@ -403,7 +474,7 @@ ACTIVE_AGENT_INDICATORS: dict[str, tuple[str, ...]] = {
 }
 
 ACTIVE_AGENT_PROCESS_PATTERNS: dict[str, re.Pattern[str]] = {
-    "agents": re.compile(r"^(?:antigravity|codex|kimi|doubao|qwen-go|qwengo|qwenwork|qianwen)(?:$|[-_.\s])"),
+    "agents": re.compile(r"^(?:antigravity|codex|kimi|doubao|qwen[-_.]?(?:go|work)|qianwen)(?:$|[-_.\s])"),
     "claude": re.compile(r"^claude(?:$|[-_.\s])"),
     "cursor": re.compile(r"^cursor(?:$|[-_.\s])"),
     "gemini": re.compile(r"^gemini(?:$|[-_.\s])"),
@@ -413,7 +484,7 @@ ACTIVE_AGENT_PROCESS_PATTERNS: dict[str, re.Pattern[str]] = {
     "copilot": re.compile(r"^copilot(?:$|[-_.\s])"),
     "codebuddy": re.compile(r"^(?:codebuddy|workbuddy)(?:$|[-_.\s])"),
     "qoder": re.compile(r"^qoder(?:$|[-_.\s])"),
-    "qwen": re.compile(r"^qwen(?!-go(?:$|[-_.\s]))(?:$|[-_.\s])"),
+    "qwen": re.compile(r"^qwen(?![-_.]?(?:go|work)(?:$|[-_.\s]))(?:$|[-_.\s])"),
     "lingma": re.compile(r"^lingma(?:$|[-_.\s])"),
     "comate": re.compile(r"^comate(?:$|[-_.\s])"),
     "iflow": re.compile(r"^iflow(?:$|[-_.\s])"),
@@ -439,37 +510,36 @@ def _env_is_truthy(env: Mapping[str, str], var: str) -> bool:
     return val.lower() not in ("0", "false", "no", "off", "none")
 
 
-def _detect_ancestor_process_names(max_depth: int = 8) -> list[str]:
-    """Retrieve ancestor process names using standard /proc where available."""
+def _detect_ancestor_process_names() -> list[str]:
+    """Walk parent process chain on Linux /proc and return ancestor process names."""
+    if not sys.platform.startswith("linux"):
+        return []
     names: list[str] = []
-    proc_dir = Path("/proc")
-    if proc_dir.is_dir():
+    seen: set[int] = set()
+    pid = os.getppid()
+    while pid > 1 and pid not in seen and len(names) < 16:
+        seen.add(pid)
+        stat_path = Path(f"/proc/{pid}/stat")
         try:
-            curr_pid = os.getppid()
-            for _ in range(max_depth):
-                if curr_pid <= 1:
-                    break
-                status_file = proc_dir / str(curr_pid) / "status"
-                if not status_file.is_file():
-                    break
-                text = status_file.read_text(encoding="utf-8", errors="ignore")
-                ppid = None
-                name = None
-                for line in text.splitlines():
-                    if line.startswith("Name:"):
-                        name = line.split(":", 1)[1].strip()
-                    elif line.startswith("PPid:"):
-                        try:
-                            ppid = int(line.split(":", 1)[1].strip())
-                        except ValueError:
-                            ppid = None
-                if name:
-                    names.append(name.lower())
-                if not ppid or ppid <= 1 or ppid == curr_pid:
-                    break
-                curr_pid = ppid
-        except Exception:
-            pass
+            if not stat_path.is_file():
+                break
+            raw = stat_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            break
+        rparen = raw.rfind(")")
+        lparen = raw.find("(")
+        if lparen == -1 or rparen == -1 or rparen <= lparen:
+            break
+        comm = raw[lparen + 1 : rparen].strip().lower()
+        if comm:
+            names.append(comm)
+        rest = raw[rparen + 2 :].split()
+        if len(rest) < 2:
+            break
+        try:
+            pid = int(rest[1])
+        except ValueError:
+            break
     return names
 
 
@@ -477,9 +547,10 @@ def _askpass_matches_ide(lowered: str, ide: str) -> bool:
     """Return True if an askpass env string points to an IDE binary/installation rather than a username."""
     escaped = re.escape(ide)
     pattern = (
-        rf"(?:^|[/\\\s-])(?:\.{escaped}(?:-server)?\b|{escaped}\.app\b|{escaped}\.exe\b|{escaped}-helper\b)"
-        rf"|[/\\](?:applications|programs|opt|bin)[/\\]{escaped}[/\\\s.-]"
-        rf"|[/\\]{escaped}[/\\][^/\\]*askpass"
+        rf"(?:^|[/\\\s])(?:\.{escaped}(?:-server)?\b|{escaped}\.app\b|{escaped}\.exe\b|{escaped}-helper\b)"
+        rf"|(?:^|[/\\\s-])--?helper={escaped}\b"
+        rf"|[/\\](?:applications|programs|program files(?: \(x86\))?|share|snap|opt|bin)[/\\]{escaped}(?:$|[/\\\s.])"
+        rf"|[/\\]{escaped}[/\\]resources[/\\]app[/\\]"
     )
     return bool(re.search(pattern, lowered))
 
@@ -534,7 +605,7 @@ def detect_active_agents(
         if target_agent:
             _add(target_agent, f"terminal emulator '{raw_val}'")
 
-    for var in ("VSCODE_GIT_ASKPASS_EXTRA_ARGS", "VSCODE_GIT_ASKPASS_MAIN"):
+    for var in ("VSCODE_GIT_ASKPASS_EXTRA_ARGS", "VSCODE_GIT_ASKPASS_MAIN", "VSCODE_GIT_ASKPASS_NODE"):
         lowered = env_map.get(var, "").lower()
         if not lowered:
             continue
@@ -578,102 +649,172 @@ def detect_active_agent(
 
 
 
-def _ensure_mdc_frontmatter(content: str) -> str:
-    """Ensure .mdc file has alwaysApply: true in YAML frontmatter."""
-    leading_ws = len(content) - len(content.lstrip())
-    leading = content[:leading_ws]
-    stripped = content[leading_ws:]
-
-    if not stripped.startswith("---"):
-        return "---\nalwaysApply: true\n---\n\n" + content
-
-    match = re.match(
-        r"^(---[ \t]*\r?\n)(.*?)(\r?\n---[ \t]*)(\r?\n|$)(.*)",
-        stripped,
-        re.DOTALL,
-    )
-    if not match:
-        return "---\nalwaysApply: true\n---\n\n" + content
-
-    opening, fm_text, closing, sep, rest = match.groups()
-    newline = "\r\n" if "\r\n" in opening else "\n"
-
-    if re.search(r"(?m)^[ \t]*alwaysApply[ \t]*:[ \t]*true[ \t]*(?:#.*)?$", fm_text):
-        return content
-
-    if re.search(r"(?m)^[ \t]*alwaysApply[ \t]*:", fm_text):
-        fm_text = re.sub(
-            r"(?m)^([ \t]*)alwaysApply[ \t]*:.*?([ \t]*(?:#.*)?)$",
-            r"\1alwaysApply: true\2",
-            fm_text,
-            count=1,
-        )
-    elif fm_text.strip():
-        fm_text = fm_text + newline + "alwaysApply: true"
+def _split_yaml_value_and_comment(raw_rest: str) -> tuple[str, str]:
+    """Split a YAML scalar suffix into (normalized_value, trailing_comment_suffix)."""
+    m = re.match(r"^(.*?)([ \t]*#.*)$", raw_rest)
+    if m:
+        val_part, comment_part = m.group(1), m.group(2)
     else:
-        fm_text = "alwaysApply: true"
-
-    return f"{leading}{opening}{fm_text}{closing}{sep}{rest}"
-
-
-def _ensure_qoder_frontmatter(content: str) -> str:
-    """Ensure Qoder .qoder/rules/*.md files have trigger: always_on in YAML frontmatter."""
-    leading_ws = len(content) - len(content.lstrip())
-    leading = content[:leading_ws]
-    stripped = content[leading_ws:]
-
-    if not stripped.startswith("---"):
-        return "---\ntrigger: always_on\n---\n\n" + content
-
-    match = re.match(
-        r"^(---[ \t]*\r?\n)(.*?)(\r?\n---[ \t]*)(\r?\n|$)(.*)",
-        stripped,
-        re.DOTALL,
-    )
-    if not match:
-        return "---\ntrigger: always_on\n---\n\n" + content
-
-    opening, fm_text, closing, sep, rest = match.groups()
-    newline = "\r\n" if "\r\n" in opening else "\n"
-
-    if re.search(r"(?m)^[ \t]*trigger[ \t]*:[ \t]*always_on[ \t]*(?:#.*)?$", fm_text):
-        return content
-
-    if re.search(r"(?m)^[ \t]*trigger[ \t]*:", fm_text):
-        fm_text = re.sub(
-            r"(?m)^([ \t]*)trigger[ \t]*:.*?([ \t]*(?:#.*)?)$",
-            r"\1trigger: always_on\2",
-            fm_text,
-            count=1,
-        )
-    elif fm_text.strip():
-        fm_text = fm_text + newline + "trigger: always_on"
-    else:
-        fm_text = "trigger: always_on"
-
-    return f"{leading}{opening}{fm_text}{closing}{sep}{rest}"
+        val_part, comment_part = raw_rest, ""
+    return val_part.strip().strip("\"'").lower(), comment_part
 
 
-def _has_valid_qoder_frontmatter(text: str) -> bool:
-    """Return True if a Qoder rule file starts with YAML frontmatter enabling always-on loading."""
+def _ensure_mdc_frontmatter(text: str) -> str:
+    """Ensure Cursor .mdc files start with YAML frontmatter containing top-level alwaysApply: true."""
+    trimmed = text.lstrip("\r\n")
+    lines = trimmed.splitlines()
+    if lines and lines[0].strip() == "---":
+        for i in range(1, len(lines)):
+            if lines[i].strip() == "---":
+                fm_lines = lines[1:i]
+                updated_fm: list[str] = []
+                last_apply_idx: int | None = None
+                for idx, line in enumerate(fm_lines):
+                    if re.match(r"^alwaysApply[ \t]*:", line):
+                        last_apply_idx = idx
+                for idx, line in enumerate(fm_lines):
+                    m = re.match(r"^(alwaysApply[ \t]*:)(.*)$", line)
+                    if m:
+                        if idx != last_apply_idx:
+                            continue
+                        val, comment = _split_yaml_value_and_comment(m.group(2))
+                        if val != "true":
+                            updated_fm.append(f"{m.group(1).rstrip()} true{comment}")
+                        else:
+                            updated_fm.append(line)
+                    else:
+                        updated_fm.append(line)
+                if last_apply_idx is None:
+                    updated_fm.append("alwaysApply: true")
+                trailing = "\n" if text.endswith("\n") else ""
+                return "\n".join(["---", *updated_fm, *lines[i:]]) + trailing
+    return f"---\nalwaysApply: true\n---\n\n{text.lstrip()}"
+
+
+def _has_valid_mdc_frontmatter(text: str) -> bool:
+    """Return True if .mdc text begins with valid YAML frontmatter enabling top-level alwaysApply: true."""
     lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
         return False
     for i in range(1, len(lines)):
         if lines[i].strip() == "---":
+            last_val: str | None = None
             for fm_line in lines[1:i]:
-                m_tr = re.match(r"^\s*trigger\s*:(.*)$", fm_line)
-                if m_tr:
-                    val = m_tr.group(1).strip().split("#", 1)[0].strip().strip("\"'").lower()
-                    if val == "always_on":
-                        return True
-                m_aa = re.match(r"^\s*alwaysApply\s*:(.*)$", fm_line)
-                if m_aa:
-                    val = m_aa.group(1).strip().split("#", 1)[0].strip().strip("\"'").lower()
-                    if val == "true":
-                        return True
-            return False
+                m = re.match(r"^alwaysApply[ \t]*:(.*)$", fm_line)
+                if m:
+                    last_val, _ = _split_yaml_value_and_comment(m.group(1))
+            return last_val == "true"
     return False
+
+
+def _ensure_qoder_frontmatter(text: str) -> str:
+    """Ensure Qoder .qoder/rules/*.md files start with YAML frontmatter enabling always-on loading."""
+    trimmed = text.lstrip("\r\n")
+    lines = trimmed.splitlines()
+    if lines and lines[0].strip() == "---":
+        for i in range(1, len(lines)):
+            if lines[i].strip() == "---":
+                fm_lines = lines[1:i]
+                last_trigger_idx: int | None = None
+                last_apply_val: str | None = None
+                for idx, line in enumerate(fm_lines):
+                    if re.match(r"^trigger[ \t]*:", line):
+                        last_trigger_idx = idx
+                    m_aa = re.match(r"^alwaysApply[ \t]*:(.*)$", line)
+                    if m_aa:
+                        last_apply_val, _ = _split_yaml_value_and_comment(m_aa.group(1))
+                if last_trigger_idx is None and last_apply_val == "true":
+                    trailing = "\n" if text.endswith("\n") else ""
+                    return "\n".join(lines) + trailing
+                updated_fm: list[str] = []
+                for idx, line in enumerate(fm_lines):
+                    m = re.match(r"^(trigger[ \t]*:)(.*)$", line)
+                    if m:
+                        if idx != last_trigger_idx:
+                            continue
+                        val, comment = _split_yaml_value_and_comment(m.group(2))
+                        if val != "always_on":
+                            updated_fm.append(f"{m.group(1).rstrip()} always_on{comment}")
+                        else:
+                            updated_fm.append(line)
+                    else:
+                        updated_fm.append(line)
+                if last_trigger_idx is None:
+                    updated_fm.append("trigger: always_on")
+                trailing = "\n" if text.endswith("\n") else ""
+                return "\n".join(["---", *updated_fm, *lines[i:]]) + trailing
+    return f"---\ntrigger: always_on\n---\n\n{text.lstrip()}"
+
+
+def _has_valid_qoder_frontmatter(text: str) -> bool:
+    """Return True if Qoder rule text begins with valid YAML frontmatter enabling always-on loading."""
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return False
+    for i in range(1, len(lines)):
+        if lines[i].strip() == "---":
+            last_trigger: str | None = None
+            last_apply: str | None = None
+            for fm_line in lines[1:i]:
+                m_tr = re.match(r"^trigger[ \t]*:(.*)$", fm_line)
+                if m_tr:
+                    last_trigger, _ = _split_yaml_value_and_comment(m_tr.group(1))
+                m_aa = re.match(r"^alwaysApply[ \t]*:(.*)$", fm_line)
+                if m_aa:
+                    last_apply, _ = _split_yaml_value_and_comment(m_aa.group(1))
+            if last_trigger is not None:
+                return last_trigger == "always_on"
+            return last_apply == "true"
+    return False
+
+
+class _MarkerEvent(NamedTuple):
+    kind: str  # "start" or "end"
+    start_offset: int
+    end_offset: int
+
+
+def _find_marker_lines(
+    text: str,
+    start_marker: str,
+    end_marker: str,
+) -> list[_MarkerEvent]:
+    """Find standalone marker lines outside fenced code blocks."""
+    events: list[_MarkerEvent] = []
+    offset = 0
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    for line in text.splitlines(keepends=True):
+        line_len = len(line)
+        m = re.match(r"^[ \t]*(`{3,}|~{3,})(.*)$", line.rstrip("\r\n"))
+        if m:
+            marker, info = m.group(1), m.group(2)
+            if not in_fence:
+                if marker[0] not in info:
+                    in_fence = True
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_len and not info.strip():
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+        if not in_fence:
+            stripped = line.strip()
+            if stripped == start_marker:
+                events.append(_MarkerEvent("start", offset, offset + line_len))
+            elif stripped == end_marker:
+                events.append(_MarkerEvent("end", offset, offset + line_len))
+        offset += line_len
+
+    return events
+
+
+def _append_block_with_sep(prefix: str, block: str) -> str:
+    """Join content and block with at most one blank line between them."""
+    sep = "" if (not prefix or prefix.endswith("\n\n")) else ("\n" if prefix.endswith("\n") else "\n\n")
+    return prefix + sep + block
 
 
 def _plan_marker_section(
@@ -684,75 +825,72 @@ def _plan_marker_section(
     is_mdc: bool = False,
     is_qoder: bool = False,
 ) -> tuple[str, str]:
-    """Compute (action, new_content) without touching the filesystem.
-
-    Splitting the plan from the write is what makes --dry-run honest: the
-    preview and the real write run through the exact same code path, so a
-    preview cannot disagree with what would have happened.
-
-    Returns action = "create" when the file does not exist yet, "update"
-    otherwise.
-    """
+    """Compute (action, new_content) for upserting a marker block losslessly."""
     block = f"{start_marker}\n{section_content.strip()}\n{end_marker}\n"
     action = "update"
 
-    def _skip_eol(text: str, idx: int) -> int:
-        if idx < len(text) and text[idx] == "\r":
-            idx += 1
-        if idx < len(text) and text[idx] == "\n":
-            idx += 1
-        return idx
-
-    if file_path.exists():
+    if _safe_exists(file_path):
         content = read_text(file_path)
+        events = _find_marker_lines(content, start_marker, end_marker)
 
-        starts = content.count(start_marker)
-        ends = content.count(end_marker)
-        s = content.find(start_marker)
-        e = content.find(end_marker)
-
-        # Case 1: Exactly one pair of markers in correct sequence
-        if starts == 1 and ends == 1 and s != -1 and e > s:
-            end_pos = _skip_eol(content, e + len(end_marker))
-            new_content = content[:s] + block + content[end_pos:]
-        # Case 2: Single unclosed start marker -> replace from start marker to end
-        elif starts == 1 and ends == 0:
-            new_content = content[:s] + block
-        # Case 3: Single orphan end marker -> replace up to end marker
-        elif starts == 0 and ends == 1:
-            end_pos = _skip_eol(content, e + len(end_marker))
-            new_content = block + content[end_pos:]
-        # Case 4: Neither marker exists -> append to file
-        elif starts == 0 and ends == 0:
-            sep = "\n\n" if content and not content.endswith("\n\n") else ("\n" if content and not content.endswith("\n") else "")
-            new_content = content + sep + block
-        # Case 5: Corrupted markers (reversed, duplicated, or trailing unclosed) -> normalize to single block
+        if not events:
+            new_content = _append_block_with_sep(content, block)
+        elif len(events) == 2 and events[0].kind == "start" and events[1].kind == "end":
+            new_content = content[: events[0].start_offset] + block + content[events[1].end_offset :]
         else:
-            parts: list[str] = []
-            inserted = False
-            pos = 0
-            while pos < len(content):
-                ns = content.find(start_marker, pos)
-                ne = content.find(end_marker, pos)
-                if ns == -1 and ne == -1:
-                    parts.append(content[pos:])
-                    break
-                if ne != -1 and (ns == -1 or ne < ns):
-                    parts.append(content[pos:ne])
-                    pos = _skip_eol(content, ne + len(end_marker))
+            # Lossless repair: keep all prose outside complete marker pairs; strip stray markers only.
+            open_starts: list[_MarkerEvent] = []
+            complete_pairs: list[tuple[int, int]] = []
+            stray_lines: list[tuple[int, int]] = []
+
+            for ev in events:
+                if ev.kind == "start":
+                    open_starts.append(ev)
+                else:
+                    if open_starts:
+                        st = open_starts.pop()
+                        complete_pairs.append((st.start_offset, ev.end_offset))
+                    else:
+                        stray_lines.append((ev.start_offset, ev.end_offset))
+            for st in open_starts:
+                stray_lines.append((st.start_offset, st.end_offset))
+
+            # Filter out nested ranges contained within an outer complete pair
+            complete_pairs.sort()
+            outer_pairs: list[tuple[int, int]] = []
+            for s, e in complete_pairs:
+                if outer_pairs and s >= outer_pairs[-1][0] and e <= outer_pairs[-1][1]:
                     continue
-                parts.append(content[pos:ns])
+                outer_pairs.append((s, e))
+
+            filtered_strays: list[tuple[int, int]] = [
+                (s, e)
+                for s, e in stray_lines
+                if not any(ps <= s and e <= pe for ps, pe in outer_pairs)
+            ]
+
+            edits: list[tuple[int, int, str]] = []
+            inserted = False
+            for s, e in outer_pairs:
                 if not inserted:
-                    parts.append(block)
+                    edits.append((s, e, block))
                     inserted = True
-                end_after = content.find(end_marker, ns + len(start_marker))
-                if end_after == -1:
-                    break
-                pos = _skip_eol(content, end_after + len(end_marker))
-            if not inserted:
-                new_content = block + "".join(parts)
-            else:
-                new_content = "".join(parts)
+                else:
+                    edits.append((s, e, ""))
+            for s, e in filtered_strays:
+                edits.append((s, e, ""))
+            edits.sort(key=lambda item: item[0])
+
+            pieces: list[str] = []
+            cursor = 0
+            for s, e, rep in edits:
+                pieces.append(content[cursor:s])
+                pieces.append(rep)
+                cursor = e
+            pieces.append(content[cursor:])
+            rebuilt = "".join(pieces)
+
+            new_content = rebuilt if inserted else _append_block_with_sep(rebuilt, block)
     else:
         new_content = block
         action = "create"
@@ -773,7 +911,7 @@ def _upsert_marker_section(
     is_mdc: bool = False,
     is_qoder: bool = False,
 ) -> str:
-    """Insert or replace the content between markers. Returns the action taken."""
+    """Insert or replace content between markers. Returns 'create' or 'update'."""
     action, new_content = _plan_marker_section(
         file_path, start_marker, end_marker, section_content, is_mdc, is_qoder
     )
@@ -788,40 +926,21 @@ def _plan_eject_marker_section(
     is_mdc: bool = False,
     is_qoder: bool = False,
 ) -> tuple[str, str, bool]:
-    """Compute (action, new_content, should_delete) for ejecting a marker block.
-
-    Returns:
-        action: "delete" (if only generated rules/frontmatter remain),
-                "update" (if user custom content remains outside markers),
-                "skip" (if file does not exist or markers not found),
-                "corrupted" (if markers are unpaired, reversed, or duplicated)
-        new_content: cleaned file content
-        should_delete: boolean indicating whether file should be unlinked
-    """
-    if not file_path.is_file():
+    """Compute (action, new_content, should_delete) for removing a standalone marker block."""
+    if not _safe_is_file(file_path):
         return "skip", "", False
 
     content = read_text(file_path)
-    starts = content.count(start_marker)
-    ends = content.count(end_marker)
+    events = _find_marker_lines(content, start_marker, end_marker)
 
-    if starts == 0 and ends == 0:
+    if not events:
         return "skip", content, False
 
-    s = content.find(start_marker)
-    e = content.find(end_marker)
-
-    if starts != 1 or ends != 1 or e <= s:
+    if not (len(events) == 2 and events[0].kind == "start" and events[1].kind == "end"):
         return "corrupted", content, False
 
-    end_pos = e + len(end_marker)
-    if end_pos < len(content) and content[end_pos] == "\r":
-        end_pos += 1
-    if end_pos < len(content) and content[end_pos] == "\n":
-        end_pos += 1
-
-    before = content[:s].rstrip()
-    after = content[end_pos:].lstrip()
+    before = content[: events[0].start_offset].rstrip()
+    after = content[events[1].end_offset :].lstrip()
 
     if before and after:
         new_content = before + "\n\n" + after
@@ -833,8 +952,6 @@ def _plan_eject_marker_section(
         new_content = ""
 
     stripped_residual = new_content.strip()
-
-    # For .mdc files, check if remaining content is only the default frontmatter
     if is_mdc:
         fm_match = re.match(
             r"^---[ \t]*\r?\n[ \t]*alwaysApply[ \t]*:[ \t]*true[ \t]*(?:#.*)?\r?\n---[ \t]*$",
@@ -842,10 +959,9 @@ def _plan_eject_marker_section(
         )
         if fm_match or not stripped_residual:
             return "delete", "", True
-
-    if is_qoder:
+    elif is_qoder:
         fm_match = re.match(
-            r"^---[ \t]*\r?\n[ \t]*(?:trigger[ \t]*:[ \t]*always_on|alwaysApply[ \t]*:[ \t]*true)[ \t]*(?:#.*)?\r?\n---[ \t]*$",
+            r"^---[ \t]*\r?\n[ \t]*(?:trigger[ \t]*:[ \t]*['\"]?always_on['\"]?|alwaysApply[ \t]*:[ \t]*['\"]?true['\"]?)[ \t]*(?:#.*)?\r?\n---[ \t]*$",
             stripped_residual,
         )
         if fm_match or not stripped_residual:
@@ -855,7 +971,6 @@ def _plan_eject_marker_section(
         return "delete", "", True
 
     return "update", new_content, False
-
 
 
 def _load_asset_template(template_name: str) -> str:
@@ -885,7 +1000,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     # A typo in --dir would otherwise scaffold into a brand new directory tree
     # without saying anything. Creating the target is legitimate; doing it
     # silently is not, so the action is always reported.
-    created_root = not target_dir.is_dir()
+    created_root = not _safe_is_dir(target_dir)
     _safe_mkdir(target_dir)
     if created_root:
         print(f"[NOTICE] Target directory did not exist; created: {target_dir}")
@@ -898,16 +1013,18 @@ def cmd_init(args: argparse.Namespace) -> int:
     mem_dir = resolve_within(target_dir, ".specify/memory", "--dir")
     _safe_mkdir(mem_dir)
     constitution_file = resolve_within(target_dir, ".specify/memory/constitution.md", "--dir")
-    if constitution_file.is_dir():
+    if _safe_is_dir(constitution_file):
         raise RuleIOError(f"Cannot write {constitution_file}: it is a directory, not a file.")
 
     const_tmpl_name = "constitution-template.en.md" if lang == "en" else "constitution-template.md"
-    if constitution_file.exists() and not args.force:
+    if _safe_exists(constitution_file) and not args.force:
         print(f"[SKIP] Constitution file already exists: {constitution_file}")
     else:
         template = _load_asset_template(const_tmpl_name)
-        rendered = template.replace("[PROJECT_NAME]", project_name)
-        rendered = rendered.replace("[PROJECT_PURPOSE_SUMMARY]", purpose)
+        rendered = _render_template(
+            template,
+            {"[PROJECT_NAME]": project_name, "[PROJECT_PURPOSE_SUMMARY]": purpose},
+        )
         write_text(constitution_file, rendered)
         print(f"[CREATED] Constitution initialized at: {constitution_file}")
 
@@ -916,9 +1033,9 @@ def cmd_init(args: argparse.Namespace) -> int:
 
     for tmpl in ["plan-template.md", "spec-template.md", "tasks-template.md"]:
         out_path = resolve_within(target_dir, f"templates/{tmpl}", "--dir")
-        if out_path.is_dir():
+        if _safe_is_dir(out_path):
             raise RuleIOError(f"Cannot write {out_path}: it is a directory, not a file.")
-        if out_path.exists() and not args.force:
+        if _safe_exists(out_path) and not args.force:
             print(f"[SKIP] Template already exists: {out_path}")
         else:
             content = _load_asset_template(tmpl)
@@ -927,13 +1044,15 @@ def cmd_init(args: argparse.Namespace) -> int:
 
     # Ensure baseline AGENTS.md exists (L0 router entry; never overwrites user edits)
     agents_file = resolve_within(target_dir, "AGENTS.md", "--dir")
-    if agents_file.is_dir():
+    if _safe_is_dir(agents_file):
         raise RuleIOError(f"Cannot write {agents_file}: it is a directory, not a file.")
     agents_tmpl_name = "agents-template.en.md" if lang == "en" else "agents-template.md"
-    if not agents_file.exists():
+    if not _safe_exists(agents_file):
         agents_tmpl = _load_asset_template(agents_tmpl_name)
-        baseline_agents = agents_tmpl.replace("[PROJECT_NAME]", project_name)
-        baseline_agents = baseline_agents.replace("[PROJECT_PURPOSE_SUMMARY]", purpose)
+        baseline_agents = _render_template(
+            agents_tmpl,
+            {"[PROJECT_NAME]": project_name, "[PROJECT_PURPOSE_SUMMARY]": purpose},
+        )
         write_text(agents_file, baseline_agents)
         print(f"[CREATED] Baseline AGENTS.md created at: {agents_file}")
     else:
@@ -1137,11 +1256,16 @@ def detect_agent_signatures(target_dir: Path) -> dict[str, list[str]]:
     """
     detected: dict[str, list[str]] = {}
     for agent, signatures in AGENT_SIGNATURES.items():
-        hits = [
-            sig
-            for sig in signatures
-            if ((target_dir / sig).is_file() if sig in FILE_ONLY_SIGNATURES else (target_dir / sig).exists())
-        ]
+        hits: list[str] = []
+        for sig in signatures:
+            raw = target_dir / sig
+            if _safe_exists(raw) or _is_symlink_or_junction(raw):
+                resolved = resolve_within(target_dir, sig, "--dir")
+                if sig in FILE_ONLY_SIGNATURES:
+                    if _safe_is_file(resolved):
+                        hits.append(sig)
+                elif _safe_is_dir(resolved):
+                    hits.append(sig)
         if hits:
             detected[agent] = hits
     return detected
@@ -1150,7 +1274,7 @@ def detect_agent_signatures(target_dir: Path) -> dict[str, list[str]]:
 def cmd_detect(args: argparse.Namespace) -> int:
     """Report which AI tools a project shows evidence of using. Writes nothing."""
     target_dir = _safe_resolve(Path(args.dir))
-    if not target_dir.is_dir():
+    if not _safe_is_dir(target_dir):
         print(f"[ERROR] Target directory does not exist: {target_dir}", file=sys.stderr)
         return 2
 
@@ -1174,12 +1298,13 @@ def cmd_detect(args: argparse.Namespace) -> int:
     else:
         print("Active runtime agent : none (no active agent environment detected)")
     print(f"Scanning {target_dir} for AI tool signatures\n")
+    agent_width = max(9, max(len(a) for a in AGENT_TARGET_MAP))
     for agent in AGENT_TARGET_MAP:
         hits = detected.get(agent)
         if hits:
-            print(f"  [FOUND]     {agent:<9} <- {', '.join(hits)}")
+            print(f"  [FOUND]     {agent:<{agent_width}} <- {', '.join(hits)}")
         else:
-            print(f"  [no trace]  {agent:<9} (nothing on disk)")
+            print(f"  [no trace]  {agent:<{agent_width}} (nothing on disk)")
 
     if not detected:
         # Not a failure of the tool: a brand-new project legitimately has no
@@ -1201,7 +1326,7 @@ def cmd_detect(args: argparse.Namespace) -> int:
                 "they use, and do NOT inject into everything.",
                 file=sys.stderr,
             )
-        if getattr(args, "fail_if_empty", False):
+        if getattr(args, "fail_if_empty", False) and not active_keys:
             return 1
         suggested_keys = list(dict.fromkeys(["agents"] + active_keys)) if active_keys else []
     else:
@@ -1408,14 +1533,17 @@ def build_pointer_content(
     lang: str,
 ) -> str:
     """Render a lightweight pointer block referencing AGENTS.md as L0 hub."""
+    rel_agents_raw = os.path.relpath(
+        target_dir / AGENT_TARGET_MAP["agents"], dest_file.parent
+    ).replace("\\", "/")
     if agent == "claude":
-        return "@AGENTS.md"
+        return f"@{rel_agents_raw}"
     if agent == "gemini":
-        return "@./AGENTS.md"
+        if "/" not in rel_agents_raw and not rel_agents_raw.startswith("."):
+            return f"@./{rel_agents_raw}"
+        return f"@{rel_agents_raw}"
 
-    rel_agents = _format_md_destination(
-        os.path.relpath(target_dir / AGENT_TARGET_MAP["agents"], dest_file.parent).replace("\\", "/")
-    )
+    rel_agents = _format_md_destination(rel_agents_raw)
     rel_const = _format_md_destination(
         os.path.relpath(const_file, dest_file.parent).replace("\\", "/")
     )
@@ -1432,16 +1560,38 @@ def build_pointer_content(
     )
 
 
+def _validate_target_ancestors(target_dir: Path, rel_path: str) -> None:
+    """Reject regular-file ancestor collisions cleanly before dry-run planning or writing."""
+    parts = [p for p in rel_path.replace("\\", "/").split("/") if p]
+    curr = target_dir
+    for part in parts[:-1]:
+        curr = curr / part
+        if _safe_is_file(curr):
+            raise RuleIOError(
+                f"Cannot create parent directory {curr}: path exists as a regular file."
+            )
+
+
+def _print_unknown_agents(unknown_agents: list[str]) -> None:
+    """Report every rejected agent key together with the full supported list and aliases."""
+    for agent in unknown_agents:
+        print(
+            f"[ERROR] Unknown agent key: '{agent}'. "
+            f"Supported: {', '.join(AGENT_TARGET_MAP)} (aliases: {', '.join(AGENT_ALIASES)})",
+            file=sys.stderr,
+        )
+
+
 def cmd_inject(args: argparse.Namespace) -> int:
     """Inject constitution summary or L0 pointers into specified agent context files."""
     target_dir = _safe_resolve(Path(args.dir))
-    if not target_dir.is_dir():
+    if not _safe_is_dir(target_dir):
         print(f"[ERROR] Target directory does not exist: {target_dir}", file=sys.stderr)
         return 2
 
     const_file = resolve_within(target_dir, args.constitution_path, "--constitution-path")
 
-    if not const_file.exists():
+    if not _safe_exists(const_file):
         print(f"[ERROR] Constitution file not found: {const_file}", file=sys.stderr)
         return 1
 
@@ -1461,14 +1611,37 @@ def cmd_inject(args: argparse.Namespace) -> int:
             print("[FAIL] Injection aborted due to --strict flag: 0 principles extracted.", file=sys.stderr)
             return 1
 
+    if not any(tok.strip() for tok in args.agents.split(",")):
+        print("[ERROR] No agent targets specified in --agents.", file=sys.stderr)
+        return 1
+
     selected_agents, unknown_agents = resolve_target_agents(args.agents, target_dir)
+    if unknown_agents:
+        # Atomic: a typo next to valid keys must write nothing at all.
+        _print_unknown_agents(unknown_agents)
+        print(
+            f"\n[FAIL] {len(unknown_agents)} agent key(s) were rejected; nothing was written.",
+            file=sys.stderr,
+        )
+        return 1
+
+    # Pre-validate every destination before touching disk so a collision on
+    # the last target cannot leave earlier targets half-written.
+    resolved_targets: list[tuple[str, str, Path]] = []
+    for agent in selected_agents:
+        rel_path = AGENT_TARGET_MAP[agent]
+        _validate_target_ancestors(target_dir, rel_path)
+        dest_file = resolve_within(target_dir, rel_path, "--agents")
+        if _safe_is_dir(dest_file):
+            raise RuleIOError(f"Cannot write {dest_file}: it is a directory, not a file.")
+        resolved_targets.append((agent, rel_path, dest_file))
 
     if mode == "pointer" and "agents" not in selected_agents and any(
         a in AGENT_TARGET_MAP and a != "agents" for a in selected_agents
     ):
         agents_file = resolve_within(target_dir, AGENT_TARGET_MAP["agents"], "--agents")
         pointer_hub_issue: str | None = None
-        if not agents_file.is_file():
+        if not _safe_is_file(agents_file):
             pointer_hub_issue = (
                 "Pointer mode writes links to AGENTS.md, which does not exist yet; "
                 "include 'agents' in --agents so pointer targets resolve."
@@ -1493,14 +1666,7 @@ def cmd_inject(args: argparse.Namespace) -> int:
 
     injected_count = 0
 
-    for agent in selected_agents:
-        if agent not in AGENT_TARGET_MAP:
-            continue
-
-        rel_path = AGENT_TARGET_MAP[agent]
-        dest_file = resolve_within(target_dir, rel_path, "--agents")
-        if dest_file.is_dir():
-            raise RuleIOError(f"Cannot write {dest_file}: it is a directory, not a file.")
+    for agent, rel_path, dest_file in resolved_targets:
         is_mdc = rel_path.endswith(".mdc")
         is_qoder = agent == "qoder"
         block_content = (
@@ -1520,7 +1686,7 @@ def cmd_inject(args: argparse.Namespace) -> int:
                 is_mdc,
                 is_qoder,
             )
-            before = dest_file.stat().st_size if dest_file.is_file() else 0
+            before = _safe_stat_size(dest_file) if _safe_is_file(dest_file) else 0
             after = len(planned.encode("utf-8"))
             print(
                 f"[DRY-RUN] would {action} {dest_file} "
@@ -1538,26 +1704,8 @@ def cmd_inject(args: argparse.Namespace) -> int:
             print(f"[{'CREATED' if action == 'create' else 'UPDATED'}] agent context: {dest_file}")
         injected_count += 1
 
-    # A misspelled target used to be reported as a warning while the command
-    # still exited 0, so typos silently produced a partially-configured
-    # project. Any rejected key is an error signal to the caller.
-    for agent in unknown_agents:
-        print(
-            f"[ERROR] Unknown agent key: '{agent}'. "
-            f"Supported: {', '.join(AGENT_TARGET_MAP)}",
-            file=sys.stderr,
-        )
-
     if injected_count == 0:
         print("[ERROR] No agent context file was updated.", file=sys.stderr)
-        return 1
-
-    if unknown_agents:
-        print(
-            f"\n[FAIL] Injected rules into {injected_count} agent file(s), "
-            f"but {len(unknown_agents)} agent key(s) were rejected.",
-            file=sys.stderr,
-        )
         return 1
 
     if getattr(args, "dry_run", False):
@@ -1577,13 +1725,13 @@ def cmd_inject(args: argparse.Namespace) -> int:
 def cmd_validate(args: argparse.Namespace) -> int:
     """Validate constitution file against governance standards."""
     target_dir = _safe_resolve(Path(args.dir))
-    if not target_dir.is_dir():
+    if not _safe_is_dir(target_dir):
         print(f"[ERROR] Target directory does not exist: {target_dir}", file=sys.stderr)
         return 2
 
     const_file = resolve_within(target_dir, args.constitution_path, "--constitution-path")
 
-    if not const_file.exists():
+    if not _safe_exists(const_file):
         print(f"[FAIL] Constitution file does not exist: {const_file}")
         return 1
 
@@ -1591,10 +1739,11 @@ def cmd_validate(args: argparse.Namespace) -> int:
 
     errors: list[str] = []
 
-    # 1. Check placeholders. Only template-shaped tokens count: a bare
-    # bracketed word such as [TODO] or [NOTE] is ordinary prose, not an
-    # unfilled slot left behind by a template.
-    tokens = re.findall(r"\[([A-Z0-9_]{3,})\]", text)
+    # 1. Check placeholders. Strip code blocks, inline code, and HTML comments
+    # first so documented examples do not trigger false positives; only
+    # template-shaped tokens count (a bare [TODO] or [NOTE] is ordinary prose).
+    prose_text = _strip_non_audited_prose(text)
+    tokens = re.findall(r"\[([A-Z0-9_]{3,})\]", prose_text)
     unresolved = [t for t in tokens if "_" in t and len(t) >= 6]
     if unresolved:
         # dict.fromkeys keeps first-occurrence order, so this message is
@@ -1641,31 +1790,41 @@ def cmd_validate(args: argparse.Namespace) -> int:
 
 
 def cmd_eject(args: argparse.Namespace) -> int:
-    """Eject injected rules from agent context files."""
+    """Eject injected rules from agent context files (symlink-safe)."""
     target_dir = _safe_resolve(Path(args.dir))
-    if not target_dir.is_dir():
+    if not _safe_is_dir(target_dir):
         print(f"[ERROR] Target directory does not exist: {target_dir}", file=sys.stderr)
         return 2
+
+    if not any(tok.strip() for tok in args.agents.split(",")):
+        print("[ERROR] No agent targets specified in --agents.", file=sys.stderr)
+        return 1
 
     selected_agents, unknown_agents = resolve_target_agents(
         args.agents, target_dir, include_default_agents=False
     )
+    if unknown_agents:
+        _print_unknown_agents(unknown_agents)
+        return 1
 
-    ejected_count = 0
+    # Pre-validate all targets before mutating any file
+    resolved_targets: list[tuple[str, str, Path, Path]] = []
     for agent in selected_agents:
-        if agent not in AGENT_TARGET_MAP:
-            continue
-
         rel_path = AGENT_TARGET_MAP[agent]
+        logical_file = target_dir.joinpath(*rel_path.split("/"))
         dest_file = resolve_within(target_dir, rel_path, "--agents")
+        if (_safe_exists(logical_file) or _is_symlink_or_junction(logical_file)) and _safe_is_dir(dest_file):
+            raise RuleIOError(f"Cannot eject {dest_file}: it is a directory, not a file.")
+        resolved_targets.append((agent, rel_path, logical_file, dest_file))
+
+    dry_run = bool(getattr(args, "dry_run", False))
+    ejected_count = 0
+    for agent, rel_path, logical_file, dest_file in resolved_targets:
         is_mdc = rel_path.endswith(".mdc")
         is_qoder = agent == "qoder"
 
-        if dest_file.is_dir():
-            raise RuleIOError(f"Cannot eject {dest_file}: it is a directory, not a file.")
-
-        if not dest_file.exists():
-            print(f"[SKIP] target file does not exist: {dest_file}")
+        if not _safe_exists(dest_file):
+            print(f"[SKIP] target file does not exist: {logical_file}")
             continue
 
         action, cleaned_content, should_delete = _plan_eject_marker_section(
@@ -1677,22 +1836,24 @@ def cmd_eject(args: argparse.Namespace) -> int:
         )
 
         if action == "skip":
-            print(f"[SKIP] no rules markers found in: {dest_file}")
+            print(f"[SKIP] no rules markers found in: {logical_file}")
             continue
 
         if action == "corrupted":
             print(
-                f"[WARN] Skipped {dest_file}: unpaired or corrupted boundary markers "
+                f"[WARN] Skipped {logical_file}: unpaired or corrupted boundary markers "
                 f"({DEFAULT_START_MARKER} / {DEFAULT_END_MARKER}).",
                 file=sys.stderr,
             )
             continue
 
-        if getattr(args, "dry_run", False):
+        logical_is_symlink = _is_symlink_or_junction(logical_file)
+        if dry_run:
             if should_delete:
-                print(f"[DRY-RUN] would delete {dest_file} (no user content remains)")
+                target_display = logical_file if logical_is_symlink else dest_file
+                print(f"[DRY-RUN] would delete {target_display} (no user content remains)")
             else:
-                before_size = dest_file.stat().st_size
+                before_size = _safe_stat_size(dest_file)
                 after_size = len(cleaned_content.encode("utf-8"))
                 print(
                     f"[DRY-RUN] would update {dest_file} "
@@ -1700,31 +1861,35 @@ def cmd_eject(args: argparse.Namespace) -> int:
                 )
         else:
             if should_delete:
-                _safe_unlink(dest_file)
-                print(f"[DELETED] empty agent context: {dest_file}")
-                parent = dest_file.parent
-                while parent != target_dir and target_dir in parent.parents:
+                if logical_is_symlink:
+                    # Only remove the logical symlink itself; never delete its target.
+                    _safe_unlink(logical_file)
+                    print(f"[DELETED] symlinked agent context: {logical_file}")
+                else:
+                    _safe_unlink(dest_file)
+                    print(f"[DELETED] empty agent context: {dest_file}")
+                # Find the shallowest symlink ancestor top-down and never rmdir through or at any symlink
+                parts = rel_path.split("/")[:-1]
+                first_sym_idx = len(parts)
+                for idx in range(len(parts)):
+                    if _is_symlink_or_junction(target_dir.joinpath(*parts[: idx + 1])):
+                        first_sym_idx = idx
+                        break
+                for depth in range(first_sym_idx, 0, -1):
+                    ancestor = target_dir.joinpath(*parts[:depth])
+                    if _is_symlink_or_junction(ancestor) or not _safe_is_dir(ancestor):
+                        break
                     try:
-                        parent.rmdir()
+                        ancestor.rmdir()
                     except OSError:
                         break
-                    parent = parent.parent
             else:
                 write_text(dest_file, cleaned_content)
                 print(f"[UPDATED] stripped rules from: {dest_file}")
 
         ejected_count += 1
 
-    for agent in unknown_agents:
-        print(
-            f"[ERROR] Unknown agent key: '{agent}'. Supported: {', '.join(AGENT_TARGET_MAP)}",
-            file=sys.stderr,
-        )
-
-    if unknown_agents:
-        return 1
-
-    if getattr(args, "dry_run", False):
+    if dry_run:
         print(f"\n[SUCCESS] Preview complete: {ejected_count} agent file(s) would be cleaned.")
     else:
         print(f"\n[SUCCESS] Successfully ejected rules from {ejected_count} agent file(s).")
@@ -1736,46 +1901,118 @@ _MD_LINK_RE = re.compile(
     r'(<[^<>\n]+>|(?:[^\s()<>]|\\.|(?:\((?:[^\s()<>]|\\.)*\)))+)'
     r'(?:[ \t]+(?:"[^"\n]*"|\'[^\'\n]*\'|\([^)\n]*\)))?[ \t]*\)'
 )
-_AT_IMPORT_RE = re.compile(r"(?m)^[ \t]*@(\S+\.(?:md|mdc))[ \t]*$", re.IGNORECASE)
+_AT_IMPORT_RE = re.compile(
+    r"(?m)^[ \t]*@((?:\.\.?/[^\s]+|[^\s]*[/\\][^\s]+|[^\s]+\.(?:md|mdc|mdr|txt|rst|yaml|yml|json|toml)))[ \t]*$",
+    re.IGNORECASE,
+)
 _SOURCE_REF_RE = re.compile(
     r"(?m)^[ \t]*(?:Rules Source of Truth:|规则事实源：)[ \t]*`([^`\n]+)`[ \t]*$"
 )
+_MD_ESCAPE_RE = re.compile(r'\\([!"#$%&\'()*+,\-./:;<=>?@\[\\\]^_`{|}~])')
+
+
+def _strip_html_comments_on_line(line: str, in_comment: bool) -> tuple[str, bool]:
+    """Strip HTML comments on one line outside inline backtick code spans, tracking multi-line state."""
+    out: list[str] = []
+    pos = 0
+    n = len(line)
+    while pos < n:
+        if in_comment:
+            close_idx = line.find("-->", pos)
+            if close_idx == -1:
+                return "".join(out), True
+            pos = close_idx + 3
+            in_comment = False
+            continue
+        if line[pos] == "`":
+            tick_end = pos
+            while tick_end < n and line[tick_end] == "`":
+                tick_end += 1
+            tick_len = tick_end - pos
+            scan = tick_end
+            close_pos = -1
+            while scan < n:
+                idx = line.find("`", scan)
+                if idx == -1:
+                    break
+                run_end = idx
+                while run_end < n and line[run_end] == "`":
+                    run_end += 1
+                if run_end - idx == tick_len:
+                    close_pos = run_end
+                    break
+                scan = run_end
+            if close_pos != -1:
+                out.append(line[pos:close_pos])
+                pos = close_pos
+            else:
+                out.append(line[pos:tick_end])
+                pos = tick_end
+            continue
+        if line.startswith("<!--", pos):
+            close_idx = line.find("-->", pos + 4)
+            if close_idx == -1:
+                return "".join(out), True
+            pos = close_idx + 3
+            continue
+        out.append(line[pos])
+        pos += 1
+    return "".join(out), False
 
 
 def _strip_fenced_code_blocks(text: str) -> str:
-    """Drop fenced code block bodies so sample snippets are not audited as links."""
+    """Drop CommonMark fenced code block bodies and HTML comments outside inline code spans."""
     out: list[str] = []
     in_fence = False
     fence_char = ""
     fence_len = 0
+    in_html_comment = False
+
     for line in text.splitlines():
-        m = re.match(r"^[ \t]*(`{3,}|~{3,})(.*)$", line)
-        if m:
-            marker, info = m.group(1), m.group(2)
-            if not in_fence:
+        if not in_fence:
+            if in_html_comment:
+                cleaned_line, in_html_comment = _strip_html_comments_on_line(line, True)
+                out.append(cleaned_line)
+                continue
+
+            m = re.match(r"^[ \t]*(`{3,}|~{3,})(.*)$", line)
+            if m:
+                marker, info = m.group(1), m.group(2)
                 if not (marker[0] == "`" and "`" in info):
                     in_fence = True
                     fence_char = marker[0]
                     fence_len = len(marker)
                     continue
-            elif marker[0] == fence_char and len(marker) >= fence_len and not info.strip():
-                in_fence = False
-                fence_char = ""
-                fence_len = 0
-                continue
-        if not in_fence:
-            out.append(line)
+
+            cleaned_line, in_html_comment = _strip_html_comments_on_line(line, False)
+            out.append(cleaned_line)
+        else:
+            m = re.match(r"^[ \t]*(`{3,}|~{3,})(.*)$", line)
+            if m:
+                marker, info = m.group(1), m.group(2)
+                if marker[0] == fence_char and len(marker) >= fence_len and not info.strip():
+                    in_fence = False
+                    fence_char = ""
+                    fence_len = 0
+                    continue
     return "\n".join(out)
 
 
 def _strip_inline_code_spans(text: str) -> str:
-    """Remove inline backtick code spans without letting unclosed backticks cross paragraphs."""
-    paragraphs = re.split(r"(\r?\n[ \t]*\r?\n)", text)
+    """Remove inline backtick code spans without crossing paragraph or heading boundaries."""
+    chunks = re.split(r"(\r?\n[ \t]*\r?\n|\r?\n(?=#{1,6}[ \t]))", text)
     pattern = re.compile(r"(`+)(?!`)(.+?)(?<!`)\1(?!`)", re.DOTALL)
     return "".join(
         part if i % 2 == 1 else pattern.sub("", part)
-        for i, part in enumerate(paragraphs)
+        for i, part in enumerate(chunks)
     )
+
+
+def _strip_non_audited_prose(text: str) -> str:
+    """Drop fenced code blocks, inline code spans, and HTML comments cleanly."""
+    no_fences = _strip_fenced_code_blocks(text)
+    no_inline = _strip_inline_code_spans(no_fences)
+    return re.sub(r"<!--.*?-->", "", no_inline, flags=re.DOTALL)
 
 
 def _estimate_tokens(text: str) -> int:
@@ -1790,25 +2027,67 @@ def _extract_marker_block(
     start_marker: str = DEFAULT_START_MARKER,
     end_marker: str = DEFAULT_END_MARKER,
 ) -> tuple[str, str]:
-    """Extract content between paired markers, reporting ('none'|'corrupted'|'ok', body)."""
-    starts = text.count(start_marker)
-    ends = text.count(end_marker)
-    if starts == 0 and ends == 0:
+    """Extract content between standalone paired markers, returning ('none'|'corrupted'|'ok', body)."""
+    events = _find_marker_lines(text, start_marker, end_marker)
+    if not events:
         return "none", ""
-    s = text.find(start_marker)
-    e = text.find(end_marker)
-    if starts != 1 or ends != 1 or e <= s:
-        return "corrupted", ""
-    return "ok", text[s + len(start_marker) : e].strip()
+    if len(events) == 2 and events[0].kind == "start" and events[1].kind == "end":
+        return "ok", text[events[0].end_offset : events[1].start_offset].strip()
+    return "corrupted", ""
+
+
+def _validate_relative_dest(
+    file_path: Path,
+    raw_dest: str,
+    target_dir: Path,
+    rel_display: str,
+    *,
+    kind: str,
+    require_file: bool = False,
+) -> str | None:
+    """Resolve one markdown link or @import destination within target_dir."""
+    unescaped = _MD_ESCAPE_RE.sub(r"\1", raw_dest.strip())
+    if kind == "link":
+        unescaped = unescaped.split("#", 1)[0].split("?", 1)[0]
+    decoded = urllib.parse.unquote(unescaped)
+    if not decoded:
+        return None
+    label = f"@{raw_dest}" if kind == "import" else raw_dest
+    if "\x00" in decoded:
+        return f"{rel_display}: {kind} '{label}' contains an invalid null byte."
+    if "\\" in decoded:
+        return f"{rel_display}: {kind} '{label}' uses backslash '\\'; use POSIX '/'."
+    if _is_windows_or_absolute_relpath(decoded):
+        return f"{rel_display}: {kind} '{label}' must be project-relative, not absolute."
+
+    try:
+        resolved = (file_path.parent / decoded).resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        return f"{rel_display}: cannot resolve {kind} '{label}': {exc}"
+
+    try:
+        resolved.relative_to(target_dir)
+    except ValueError:
+        return f"{rel_display}: {kind} '{label}' escapes project root ({target_dir})."
+
+    if require_file:
+        if not _safe_is_file(resolved):
+            return f"{rel_display}: broken @import target '{raw_dest}' (expected at {resolved})."
+    else:
+        if not _safe_exists(resolved):
+            return f"{rel_display}: broken {kind} target '{raw_dest}' (expected at {resolved})."
+
+    return None
 
 
 def _check_context_links(file_path: Path, text: str, target_dir: Path) -> list[str]:
     """Verify markdown links, @import lines, and source-of-truth paths resolve within target_dir."""
     errors: list[str] = []
+    # _strip_fenced_code_blocks drops fences + HTML comments outside backticks,
+    # keeping backticked Rules Source of Truth paths intact before stripping inline code.
     cleaned = _strip_fenced_code_blocks(text)
-    cleaned = re.sub(r"<!--.*?-->", "", cleaned, flags=re.DOTALL)
     source_refs = _SOURCE_REF_RE.findall(cleaned)
-    cleaned_links = _strip_inline_code_spans(cleaned)
+    cleaned_links = re.sub(r"<!--.*?-->", "", _strip_inline_code_spans(cleaned), flags=re.DOTALL)
     rel_display = os.path.relpath(file_path, target_dir).replace("\\", "/")
 
     # 1. Markdown links
@@ -1823,61 +2102,19 @@ def _check_context_links(file_path: Path, text: str, target_dir: Path) -> list[s
         if re.match(r"^(?:https?|mailto|tel|data):", raw_target, re.IGNORECASE):
             continue
 
-        path_part = urllib.parse.unquote(raw_target.split("#", 1)[0].split("?", 1)[0])
-        if not path_part:
-            continue
-        if path_part.startswith("/") or Path(path_part).is_absolute():
-            errors.append(
-                f"{rel_display}: link '{raw_target}' must be project-relative, not absolute."
-            )
-            continue
+        err = _validate_relative_dest(
+            file_path, raw_target, target_dir, rel_display, kind="link", require_file=False
+        )
+        if err:
+            errors.append(err)
 
-        try:
-            resolved = (file_path.parent / path_part).resolve()
-        except (OSError, RuntimeError) as exc:
-            errors.append(
-                f"{rel_display}: cannot resolve link '{raw_target}': {exc}"
-            )
-            continue
-        try:
-            resolved.relative_to(target_dir)
-        except ValueError:
-            errors.append(
-                f"{rel_display}: link '{raw_target}' escapes project root ({target_dir})."
-            )
-            continue
-        if not resolved.exists():
-            errors.append(
-                f"{rel_display}: broken link target '{raw_target}' (expected at {resolved})."
-            )
-
-    # 2. Standalone @import lines (e.g. @AGENTS.md, @./AGENTS.md)
+    # 2. Standalone @import lines (e.g. @AGENTS.md, @./AGENTS.md, @rules/custom.mdr)
     for raw_imp in _AT_IMPORT_RE.findall(cleaned_links):
-        imp_path = urllib.parse.unquote(raw_imp.strip())
-        if imp_path.startswith("/") or Path(imp_path).is_absolute():
-            errors.append(
-                f"{rel_display}: import '@{raw_imp}' must be project-relative, not absolute."
-            )
-            continue
-
-        try:
-            resolved = (file_path.parent / imp_path).resolve()
-        except (OSError, RuntimeError) as exc:
-            errors.append(
-                f"{rel_display}: cannot resolve import '@{raw_imp}': {exc}"
-            )
-            continue
-        try:
-            resolved.relative_to(target_dir)
-        except ValueError:
-            errors.append(
-                f"{rel_display}: import '@{raw_imp}' escapes project root ({target_dir})."
-            )
-            continue
-        if not resolved.is_file():
-            errors.append(
-                f"{rel_display}: broken @import target '{raw_imp}' (expected at {resolved})."
-            )
+        err = _validate_relative_dest(
+            file_path, raw_imp.strip(), target_dir, rel_display, kind="import", require_file=True
+        )
+        if err:
+            errors.append(err)
 
     # 3. Backticked Rules Source of Truth / 规则事实源 paths
     for ref_path in source_refs:
@@ -1886,7 +2123,7 @@ def _check_context_links(file_path: Path, text: str, target_dir: Path) -> list[s
         except RuleIOError as exc:
             errors.append(f"{rel_display}: {exc}")
             continue
-        if not resolved.is_file():
+        if not _safe_is_file(resolved):
             errors.append(
                 f"{rel_display}: broken source reference '{ref_path}' (expected at {resolved})."
             )
@@ -1897,7 +2134,7 @@ def _check_context_links(file_path: Path, text: str, target_dir: Path) -> list[s
 def cmd_audit(args: argparse.Namespace) -> int:
     """Audit agent context files for broken links, sync drift, and context budget (read-only)."""
     target_dir = _safe_resolve(Path(args.dir))
-    if not target_dir.is_dir():
+    if not _safe_is_dir(target_dir):
         print(f"[ERROR] Target directory does not exist: {target_dir}", file=sys.stderr)
         return 2
 
@@ -1908,9 +2145,9 @@ def cmd_audit(args: argparse.Namespace) -> int:
 
     expected_inline: str | None = None
     lang = "en"
-    if const_file.is_dir():
+    if _safe_is_dir(const_file):
         raise RuleIOError(f"Cannot read {const_file}: it is a directory, not a file.")
-    if const_file.exists():
+    if _safe_exists(const_file):
         const_text = read_text(const_file)
         expected_inline, principles_data, lang = build_summary_content(
             const_text,
@@ -1937,7 +2174,10 @@ def cmd_audit(args: argparse.Namespace) -> int:
                 agents_arg, target_dir, include_default_agents=False
             )
             for agent in unknown_agents:
-                msg = f"Unknown agent key: '{agent}'. Supported: {', '.join(AGENT_TARGET_MAP)}"
+                msg = (
+                    f"Unknown agent key: '{agent}'. "
+                    f"Supported: {', '.join(AGENT_TARGET_MAP)} (aliases: {', '.join(AGENT_ALIASES)})"
+                )
                 print(f"[ERROR] {msg}", file=sys.stderr)
                 errors.append(msg)
             for agent in selected_agents:
@@ -1946,9 +2186,9 @@ def cmd_audit(args: argparse.Namespace) -> int:
                 rel = AGENT_TARGET_MAP[agent]
                 raw = target_dir / rel
                 dest = resolve_within(target_dir, rel, "--agents")
-                if dest.is_dir():
+                if _safe_is_dir(dest):
                     errors.append(f"{rel}: expected a file, found a directory.")
-                elif dest.exists():
+                elif _safe_exists(dest):
                     target_entries.append((agent, rel, dest))
                 elif _is_symlink_or_junction(raw):
                     errors.append(f"{rel}: broken symlink target ({dest}).")
@@ -1957,23 +2197,28 @@ def cmd_audit(args: argparse.Namespace) -> int:
     else:
         for agent, rel in AGENT_TARGET_MAP.items():
             raw = target_dir / rel
-            if raw.exists() or _is_symlink_or_junction(raw):
+            parts = rel.split("/")
+            has_parent_sym = any(
+                _is_symlink_or_junction(target_dir.joinpath(*parts[:d]))
+                for d in range(1, len(parts))
+            )
+            if _safe_exists(raw) or _is_symlink_or_junction(raw) or has_parent_sym:
                 dest = resolve_within(target_dir, rel, "--dir")
-                if dest.is_dir():
+                if _safe_is_dir(dest):
                     errors.append(f"{rel}: expected a file, found a directory.")
-                elif dest.exists():
+                elif _safe_exists(dest):
                     target_entries.append((agent, rel, dest))
-                else:
+                elif _is_symlink_or_junction(raw):
                     errors.append(f"{rel}: broken symlink target ({dest}).")
 
     raw_agents_path = target_dir / AGENT_TARGET_MAP["agents"]
     agents_path: Path | None = None
-    if raw_agents_path.exists() or _is_symlink_or_junction(raw_agents_path):
+    if _safe_exists(raw_agents_path) or _is_symlink_or_junction(raw_agents_path):
         agents_path = resolve_within(target_dir, AGENT_TARGET_MAP["agents"], "--dir")
 
     agents_marker_state = "none"
     agents_actual_block = ""
-    if agents_path is not None and agents_path.is_file():
+    if agents_path is not None and _safe_is_file(agents_path):
         agents_marker_state, agents_actual_block = _extract_marker_block(read_text(agents_path))
 
     agents_in_entries = any(agent == "agents" for agent, _, _ in target_entries)
@@ -1986,6 +2231,10 @@ def cmd_audit(args: argparse.Namespace) -> int:
     for agent, rel_path, file_path in target_entries:
         text = read_text(file_path)
         errors.extend(_check_context_links(file_path, text, target_dir))
+        if rel_path.endswith(".mdc") and not _has_valid_mdc_frontmatter(text):
+            errors.append(
+                f"{rel_path}: missing valid YAML frontmatter with 'alwaysApply: true'; re-run inject."
+            )
         if agent == "qoder" and not _has_valid_qoder_frontmatter(text):
             errors.append(
                 f"{rel_path}: missing valid YAML frontmatter with 'trigger: always_on'; re-run inject."
@@ -2013,7 +2262,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
                     if actual_block == expected_pointer:
                         if not agents_in_entries and not checked_pointer_hub:
                             checked_pointer_hub = True
-                            if agents_path is None or not agents_path.is_file():
+                            if agents_path is None or not _safe_is_file(agents_path):
                                 warnings.append(
                                     f"{rel_path} uses pointer mode, but AGENTS.md has no injected rules "
                                     "block yet; run inject including 'agents'."
@@ -2174,12 +2423,18 @@ def collect_project_inventory(
     env: Mapping[str, str] | None = None,
 ) -> dict[str, object]:
     """Collect a deterministic, read-only snapshot of an existing or empty project."""
+    # Verify root directory is readable up front so chmod 000 raises RuleIOError cleanly
+    _safe_iterdir(target_dir)
+
     source_file_count = 0
     test_file_count = 0
     walked = 0
     walk_truncated = False
 
-    for dirpath, dirnames, filenames in os.walk(target_dir):
+    def _on_walk_error(exc: OSError) -> None:
+        raise RuleIOError(f"Cannot traverse {exc.filename or target_dir}: {exc}") from exc
+
+    for dirpath, dirnames, filenames in os.walk(target_dir, onerror=_on_walk_error):
         dirnames[:] = sorted(d for d in dirnames if d not in INVENTORY_SKIP_DIRS)
         rel_dir = Path(dirpath).relative_to(target_dir)
         for fname in sorted(filenames):
@@ -2201,10 +2456,10 @@ def collect_project_inventory(
     manifests: list[str] = []
     tech_stacks: list[str] = []
     for manifest_name, stack in MANIFEST_STACK_MAP.items():
-        if (target_dir / manifest_name).is_file():
+        if _safe_is_file(target_dir / manifest_name):
             manifests.append(manifest_name)
             tech_stacks.append(stack)
-    if (target_dir / ".github" / "workflows").is_dir():
+    if _safe_is_dir(target_dir / ".github" / "workflows"):
         manifests.append(".github/workflows")
 
     manifests = sorted(set(manifests))
@@ -2216,9 +2471,9 @@ def collect_project_inventory(
     context_files: list[dict[str, object]] = []
     for agent, rel_path in AGENT_TARGET_MAP.items():
         ctx_path = target_dir / rel_path
-        if ctx_path.exists() or _is_symlink_or_junction(ctx_path):
+        if _safe_exists(ctx_path) or _is_symlink_or_junction(ctx_path):
             resolved_ctx = resolve_within(target_dir, rel_path, "--dir")
-            if resolved_ctx.is_file():
+            if _safe_is_file(resolved_ctx):
                 text = read_text(resolved_ctx)
                 marker_state, _ = _extract_marker_block(text)
                 if marker_state == "ok":
@@ -2235,19 +2490,19 @@ def collect_project_inventory(
                 })
 
     legacy_candidates: list[dict[str, str]] = []
-    if (target_dir / ".cursorrules").exists():
+    if _safe_exists(target_dir / ".cursorrules"):
         note = (
             "legacy-alongside-new"
-            if (target_dir / ".cursor" / "rules").is_dir()
+            if _safe_is_dir(target_dir / ".cursor" / "rules")
             else "legacy-format"
         )
         legacy_candidates.append({"path": ".cursorrules", "note": note})
 
     governance_docs = [
         candidate for candidate in sorted(GOVERNANCE_DOC_CANDIDATES)
-        if (target_dir / candidate).exists()
+        if _safe_exists(target_dir / candidate)
     ]
-    has_constitution = (target_dir / ".specify" / "memory" / "constitution.md").is_file()
+    has_constitution = _safe_is_file(target_dir / ".specify" / "memory" / "constitution.md")
     has_context_files = bool(context_files)
     has_tool_configs = bool(on_disk_tools)
     arch_doc_names = {"ARCHITECTURE.md", "DESIGN.md", "docs", "templates"}
@@ -2319,7 +2574,7 @@ def collect_project_inventory(
 def cmd_inventory(args: argparse.Namespace) -> int:
     """Inspect an existing repository for mode selection and brownfield adoption (read-only)."""
     target_dir = _safe_resolve(Path(args.dir))
-    if not target_dir.is_dir():
+    if not _safe_is_dir(target_dir):
         print(f"[ERROR] Target directory does not exist: {target_dir}", file=sys.stderr)
         return 2
 
@@ -2538,7 +2793,11 @@ def main(argv: list[str] | None = None) -> int:
     p_audit.add_argument(
         "--agents",
         default=None,
-        help="Optional comma-separated agent keys to audit (e.g. 'agents,claude,cursor', 'auto', or 'current'; default: all existing context files)",
+        help=(
+            "Optional comma-separated agent keys to audit "
+            f"(e.g. 'agents,claude,cursor', 'auto', or 'current'; aliases: {', '.join(AGENT_ALIASES)}; "
+            "default: all existing context files)"
+        ),
     )
     p_audit.add_argument(
         "--max-rule-len",

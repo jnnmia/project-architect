@@ -10,7 +10,8 @@ This directory showcases an actual project initialized and governed by `project-
 - `templates/`: Work planning templates (`plan-template.md`, `spec-template.md`, `tasks-template.md`) with evidence gates.
 
 ## Validation
-To validate this example:
+To validate and audit this example:
 ```bash
 python ../../scripts/scaffold_rules.py validate --dir .
+python ../../scripts/scaffold_rules.py audit --dir . --strict
 ```
